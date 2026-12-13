@@ -51,6 +51,7 @@ import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { MODE_CONFIG_ID, isSessionExecutionMode } from './mode-bridge.js'
 import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
@@ -123,6 +124,7 @@ const PI_COMMANDS_TIMEOUT_MS = 5_000
 /** Lists pi's extension commands, prompt templates and skills; null if pi can't. */
 async function listPiCommands(proc: PiRpcProcess): Promise<PiCommand[] | null> {
   try {
+    if (typeof proc.getCommands !== 'function') return null
     return parsePiCommands(await proc.getCommands(PI_COMMANDS_TIMEOUT_MS))
   } catch {
     return null
@@ -151,6 +153,7 @@ export class PiAcpAgent implements ACPAgent {
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
+  private supportsFormElicitation = false
 
   dispose(): void {
     this.sessions.disposeAll()
@@ -262,7 +265,9 @@ export class PiAcpAgent implements ACPAgent {
         cwd,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
-        proc
+        proc,
+        supportsFormElicitation: this.supportsFormElicitation,
+        onModeChanged: s => this.handleSessionModeChanged(s)
       })
       if (opts?.announce !== false) session.announce()
 
@@ -287,6 +292,8 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    const caps = (params as { clientCapabilities?: { elicitation?: { form?: unknown } } })?.clientCapabilities
+    this.supportsFormElicitation = Boolean(caps?.elicitation?.form)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -334,7 +341,9 @@ export class PiAcpAgent implements ACPAgent {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       conn: this.conn,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      supportsFormElicitation: this.supportsFormElicitation,
+      onModeChanged: s => this.handleSessionModeChanged(s)
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -398,35 +407,30 @@ export class PiAcpAgent implements ACPAgent {
       )
     }
 
+    const piCommands = await piCommandsPromise
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       if (stateErr) throw stateErr
-      configuration = await getSessionConfiguration(session.proc, { state, availableModels })
+      configuration = await getSessionConfiguration(session, { state, availableModels, piCommands })
     } catch (err) {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
     const { configOptions, models, modes } = configuration
-    const piCommands = await piCommandsPromise
 
     const quietStartup = getQuietStartup(params.cwd)
-    const checkForUpdates = isUpdateCheckEnabled()
-    // Each probe blocks session/new, so skip `pi --version` when nothing will show it.
-    const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion() : null
-    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
-
-    // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
-    // the "New version available" notice (if any) since it's high-signal and actionable.
-    const preludeText = quietStartup
-      ? updateNotice
-        ? updateNotice + '\n'
-        : ''
-      : buildStartupInfo({
-          cwd: params.cwd,
-          piCommands,
-          piVersion,
-          updateNotice
-        })
+    let preludeText = ''
+    if (!quietStartup) {
+      const checkForUpdates = isUpdateCheckEnabled()
+      const piVersion = getInstalledPiVersion()
+      const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
+      preludeText = buildStartupInfo({
+        cwd: params.cwd,
+        piCommands,
+        piVersion,
+        updateNotice
+      })
+    }
 
     if (preludeText) session.setStartupInfo(preludeText)
 
@@ -1049,9 +1053,12 @@ export class PiAcpAgent implements ACPAgent {
       announce: false
     })
     const proc = session.proc
+    const piCommandsPromise = listPiCommands(proc)
+    let piCommands: PiCommand[] | null = null
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
-      configuration = await getSessionConfiguration(proc)
+      piCommands = await piCommandsPromise
+      configuration = await getSessionConfiguration(session, { piCommands })
     } catch (err) {
       this.closeIfCurrent(session)
       throw err
@@ -1205,7 +1212,7 @@ export class PiAcpAgent implements ACPAgent {
     setTimeout(() => {
       void (async () => {
         await session.publishContextUsage()
-        await this.publishAvailableCommands(session.sessionId, await listPiCommands(proc), enableSkillCommands)
+        await this.publishAvailableCommands(session.sessionId, piCommands, enableSkillCommands)
       })()
     }, 0)
 
@@ -1240,10 +1247,15 @@ export class PiAcpAgent implements ACPAgent {
     return {}
   }
 
+  private async handleSessionModeChanged(session: PiAcpSession): Promise<void> {
+    if (session.isClosed || this.sessions.maybeGet(session.sessionId) !== session) return
+    await emitConfigOptionsUpdate(this.conn, session, { includeLegacyModeUpdate: false }).catch(() => {})
+  }
+
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
     await setSessionModel(session.proc, params.modelId)
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session)
     await session.publishContextUsage()
   }
 
@@ -1257,7 +1269,7 @@ export class PiAcpAgent implements ACPAgent {
 
     await session.proc.setThinkingLevel(mode)
 
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session)
 
     return {}
   }
@@ -1266,6 +1278,7 @@ export class PiAcpAgent implements ACPAgent {
     const session = await this.restoreSession(params.sessionId)
     const configId = String(params.configId)
     let modelChanged = false
+    let includeLegacyModeUpdate = true
 
     if (typeof params.value !== 'string') {
       throw RequestError.invalidParams(`Expected string value for config option: ${configId}`)
@@ -1280,11 +1293,21 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       await session.proc.setThinkingLevel(params.value)
+    } else if (configId === MODE_CONFIG_ID) {
+      if (!isSessionExecutionMode(params.value)) {
+        throw RequestError.invalidParams(`Invalid mode: ${params.value}`)
+      }
+      const modeOption = await resolveModeOption(session)
+      if (!modeOption) {
+        throw RequestError.invalidParams(`Unknown config option: ${configId}`)
+      }
+      await session.setExecutionMode(params.value)
+      includeLegacyModeUpdate = false
     } else {
       throw RequestError.invalidParams(`Unknown config option: ${configId}`)
     }
 
-    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    const configOptions = await emitConfigOptionsUpdate(this.conn, session, { includeLegacyModeUpdate })
     // A different model can mean a different context window; refresh it immediately.
     if (modelChanged) await session.publishContextUsage()
     return { configOptions }
@@ -1320,9 +1343,25 @@ async function getThinkingState(
   }
 }
 
+async function resolveModeOption(
+  session: PiAcpSession,
+  preCommands?: PiCommand[] | null
+): Promise<SessionConfigOption | null> {
+  const bridge = (session as Partial<PiAcpSession>).modeBridge
+  if (!bridge) return null
+
+  if (preCommands !== undefined) {
+    bridge.detectFromCommands(preCommands)
+  } else if (bridge.isEnabled === null) {
+    bridge.detectFromCommands(await listPiCommands(session.proc))
+  }
+
+  return bridge.toConfigOption()
+}
+
 async function getSessionConfiguration(
-  proc: PiRpcProcess,
-  pre?: { state?: any | null; availableModels?: any | null }
+  session: PiAcpSession,
+  pre?: { state?: any | null; availableModels?: any | null; piCommands?: PiCommand[] | null }
 ): Promise<{
   configOptions: SessionConfigOption[]
   models: {
@@ -1338,17 +1377,23 @@ async function getSessionConfiguration(
     currentModeId: string
   }
 }> {
+  const proc = session.proc
   const state = pre?.state ?? (await proc.getState())
-  const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
+  const [models, modes, modeOption] = await Promise.all([
+    getModelState(proc, { ...pre, state }),
+    getThinkingState(proc, { state }),
+    resolveModeOption(session, pre?.piCommands)
+  ])
 
   return {
-    configOptions: buildConfigOptions({ models, modes }),
+    configOptions: buildConfigOptions({ modeOption, models, modes }),
     models,
     modes
   }
 }
 
 function buildConfigOptions(state: {
+  modeOption: SessionConfigOption | null
   models: {
     availableModels: AdvertisedModel[]
     currentModelId: string
@@ -1392,6 +1437,10 @@ function buildConfigOptions(state: {
         description: model.description ?? null
       }))
     })
+  }
+
+  if (state.modeOption) {
+    configOptions.unshift(state.modeOption)
   }
 
   return configOptions
@@ -1476,17 +1525,19 @@ async function getModelState(
 
 async function emitConfigOptionsUpdate(
   conn: AgentSideConnection,
-  sessionId: string,
-  proc: PiRpcProcess
+  session: PiAcpSession,
+  opts?: { includeLegacyModeUpdate?: boolean }
 ): Promise<SessionConfigOption[]> {
-  const { configOptions, modes } = await getSessionConfiguration(proc)
+  const { configOptions, modes } = await getSessionConfiguration(session)
 
+  if (opts?.includeLegacyModeUpdate !== false) {
+    await conn.sessionUpdate({
+      sessionId: session.sessionId,
+      update: { sessionUpdate: 'current_mode_update', currentModeId: modes.currentModeId }
+    })
+  }
   await conn.sessionUpdate({
-    sessionId,
-    update: { sessionUpdate: 'current_mode_update', currentModeId: modes.currentModeId }
-  })
-  await conn.sessionUpdate({
-    sessionId,
+    sessionId: session.sessionId,
     update: {
       sessionUpdate: 'config_option_update',
       configOptions

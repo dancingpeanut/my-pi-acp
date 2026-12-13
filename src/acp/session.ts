@@ -33,12 +33,18 @@ import {
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
+import { ModeBridge, type SessionExecutionMode } from './mode-bridge.js'
+import { ASK_FORM_FALLBACK_TOKEN, ASK_FORM_INPUT_TITLE, buildAskUserQuestionElicitationRequest } from './ask-form.js'
+
+export { ASK_FORM_FALLBACK_TOKEN, ASK_FORM_INPUT_TITLE }
 
 type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
   conn: AgentSideConnection
   piCommand?: string
+  supportsFormElicitation?: boolean
+  onModeChanged?: (session: PiAcpSession) => Promise<void> | void
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -285,7 +291,9 @@ export class SessionManager {
       proc,
       conn: params.conn,
       autoTitle: true,
-      announced: false
+      announced: false,
+      supportsFormElicitation: params.supportsFormElicitation,
+      onModeChanged: params.onModeChanged
     })
 
     this.sessions.set(sessionId, session)
@@ -316,7 +324,9 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       autoTitle: false,
-      announced: false
+      announced: false,
+      supportsFormElicitation: params.supportsFormElicitation,
+      onModeChanged: params.onModeChanged
     })
 
     this.sessions.set(sessionId, session)
@@ -344,7 +354,15 @@ export class PiAcpSession {
   private titleUpdateQueue: Promise<void> = Promise.resolve()
 
   readonly proc: PiRpcProcess
+  readonly modeBridge = new ModeBridge()
   private readonly conn: AgentSideConnection
+  private supportsFormElicitation: boolean
+  private activeAskToolCallId: string | null = null
+  private readonly onModeChanged?: (session: PiAcpSession) => Promise<void> | void
+  private modeChangeQueue: Promise<void> = Promise.resolve()
+  private pendingModeSync: Promise<void> = Promise.resolve()
+  private flushingPendingModeCount = 0
+  private pendingPreAnnounceModeSync = false
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -428,12 +446,16 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    supportsFormElicitation?: boolean
+    onModeChanged?: (session: PiAcpSession) => Promise<void> | void
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
+    this.supportsFormElicitation = opts.supportsFormElicitation ?? false
+    this.onModeChanged = opts.onModeChanged
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
@@ -508,7 +530,7 @@ export class PiAcpSession {
       const queued: QueuedTurn = { message, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
-      if (this.pendingTurn || this.untrackedRun) {
+      if (this.pendingTurn || this.untrackedRun || this.flushingPendingModeCount > 0) {
         this.turnQueue.push(queued)
 
         // Best-effort: notify client that a prompt was queued.
@@ -590,6 +612,80 @@ export class PiAcpSession {
     await Promise.all([cleared, this.proc.abort()])
   }
 
+  private get isModeSwitchDeferred(): boolean {
+    return this.pendingTurn !== null || this.untrackedRun || this.openExtensionDialogs > 0
+  }
+
+  private enqueueModeChange<T>(update: () => Promise<T>): Promise<T> {
+    const result = this.modeChangeQueue.then(update)
+    this.modeChangeQueue = result.then(
+      () => {},
+      () => {}
+    )
+    return result
+  }
+
+  private scheduleModeSync(): void {
+    if (!this.onModeChanged || this.isClosed) return
+    const notify = this.onModeChanged
+    this.pendingModeSync = this.pendingModeSync.then(() => notify(this)).catch(() => {})
+  }
+
+  private async execExtensionCommand(commandText: string): Promise<void> {
+    if (typeof this.proc.sendExtensionCommand === 'function') {
+      await this.proc.sendExtensionCommand(commandText)
+      return
+    }
+    const disposition = await this.proc.prompt(commandText)
+    if (disposition === 'started' || disposition === 'queued') {
+      throw new Error(`pi extension command was not handled: ${commandText}`)
+    }
+  }
+
+  async setExecutionMode(target: SessionExecutionMode): Promise<void> {
+    return this.enqueueModeChange(async () => {
+      if (this.terminalError) throw this.terminalError
+      if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
+      await this.modeBridge.requestModeChange(target, this.isModeSwitchDeferred, cmd => this.execExtensionCommand(cmd))
+    })
+  }
+
+  private async flushPendingModeIfIdle(): Promise<void> {
+    if (this.isClosed || this.isModeSwitchDeferred || this.modeBridge.queuedMode === null) return
+    let shouldNotify = false
+    try {
+      shouldNotify = await this.enqueueModeChange(async () => {
+        if (this.isClosed || this.isModeSwitchDeferred || this.modeBridge.queuedMode === null) return false
+        return await this.modeBridge.flushPendingIfIdle(cmd => this.execExtensionCommand(cmd))
+      })
+    } catch {
+      // Roll back optimistic mode selection in the client UI if the deferred switch fails.
+      shouldNotify = true
+    }
+    if (shouldNotify && this.announced && this.modeBridge.isEnabled === true) {
+      this.scheduleModeSync()
+      await waitAtMost(this.pendingModeSync, SESSION_STATS_TIMEOUT_MS)
+    }
+  }
+
+  private flushPendingModeThenStartNextTurnGuarded(): void {
+    void this.flushPendingModeThenStartNextTurn().catch(err =>
+      this.fail(err instanceof Error ? err : new Error(String(err)))
+    )
+  }
+
+  private async flushPendingModeThenStartNextTurn(): Promise<void> {
+    this.flushingPendingModeCount++
+    try {
+      await this.flushPendingModeIfIdle()
+    } finally {
+      this.flushingPendingModeCount--
+    }
+    if (!this.isClosed && !this.untrackedRun && !this.pendingTurn && this.flushingPendingModeCount === 0) {
+      this.startNextQueuedTurn()
+    }
+  }
+
   async setSessionName(name: string): Promise<void> {
     return this.enqueueTitleUpdate(async () => {
       await this.proc.setSessionName(name)
@@ -653,6 +749,10 @@ export class PiAcpSession {
       const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
       if (saved === -1) this.emitImmediate(update)
       else replayed.splice(saved, 1)
+    }
+    if (this.pendingPreAnnounceModeSync) {
+      this.pendingPreAnnounceModeSync = false
+      if (this.modeBridge.isEnabled === true) this.scheduleModeSync()
     }
     this.announcedSignal.resolve()
   }
@@ -813,7 +913,10 @@ export class PiAcpSession {
     // Deliver pi events and context usage before settling the ACP request. A refresh may already
     // be in flight, so bound the whole wait rather than each request.
     this.releaseAnswer()
-    await waitAtMost(this.refreshContextUsage(), SESSION_STATS_TIMEOUT_MS)
+    await Promise.all([
+      waitAtMost(this.refreshContextUsage(), SESSION_STATS_TIMEOUT_MS),
+      waitAtMost(this.pendingModeSync, SESSION_STATS_TIMEOUT_MS)
+    ])
     await this.flushEmits()
     if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
     if (handled && turn.modelStarted) return
@@ -823,10 +926,22 @@ export class PiAcpSession {
     }
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
-    turn.resolve(reason)
     this.pendingTurn = null
+    const needsDeferredModeFlush =
+      !this.untrackedRun && this.openExtensionDialogs === 0 && this.modeBridge.queuedMode !== null
+    if (needsDeferredModeFlush) {
+      this.flushingPendingModeCount++
+      try {
+        await this.flushPendingModeIfIdle()
+      } finally {
+        this.flushingPendingModeCount--
+      }
+    }
+    turn.resolve(this.disposed ? 'cancelled' : reason)
     // A run pi started while this turn settled (e.g. from an agent_settled hook) goes first.
-    if (!this.untrackedRun) this.startNextQueuedTurn()
+    if (!this.untrackedRun && !this.pendingTurn && !this.isClosed && this.flushingPendingModeCount === 0) {
+      this.startNextQueuedTurn()
+    }
   }
 
   private startNextQueuedTurn(): void {
@@ -930,6 +1045,9 @@ export class PiAcpSession {
     this.fileMutationToolCallIds.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
+    if (this.activeAskToolCallId === toolCallId) {
+      this.activeAskToolCallId = null
+    }
   }
 
   private startTurn(t: QueuedTurn): void {
@@ -1126,6 +1244,9 @@ export class PiAcpSession {
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
         this.toolCallsAwaitingOutput.add(toolCallId)
+        if (toolName === 'ask_user_question') {
+          this.activeAskToolCallId = toolCallId
+        }
         let line: number | undefined
 
         if (isBashTool(toolName)) {
@@ -1409,7 +1530,13 @@ export class PiAcpSession {
         this.failUnfinishedToolCalls()
         if (this.untrackedRun) {
           this.untrackedRun = false
-          if (!this.pendingTurn) this.startNextQueuedTurn()
+          if (!this.pendingTurn) {
+            if (this.openExtensionDialogs === 0 && this.modeBridge.queuedMode !== null) {
+              this.flushPendingModeThenStartNextTurnGuarded()
+            } else {
+              this.startNextQueuedTurn()
+            }
+          }
         } else if (this.pendingTurn) {
           this.pendingTurn.piSettled = true
           this.settleTurnGuarded(this.pendingTurn)
@@ -1446,7 +1573,12 @@ export class PiAcpSession {
           if (this.currentToolCalls.get(toolCallId) === 'pending') this.setToolCallStatus(toolCallId, 'in_progress')
         }
       }
-      if (this.openExtensionDialogs === 0) this.toolCallsHeldByDialog.clear()
+      if (this.openExtensionDialogs === 0) {
+        this.toolCallsHeldByDialog.clear()
+        if (!this.isModeSwitchDeferred && this.modeBridge.queuedMode !== null) {
+          this.flushPendingModeThenStartNextTurnGuarded()
+        }
+      }
     }
   }
 
@@ -1456,14 +1588,25 @@ export class PiAcpSession {
   }
 
   private async handleExtensionUiRequest(ev: PiRpcEvent): Promise<void> {
-    const id = stringProp(ev, 'id')
     const method = stringProp(ev, 'method')
+    if (method === 'setStatus') {
+      const res = this.modeBridge.handleStatusEvent(ev.statusKey, ev.statusText)
+      if (res.external && res.changed && this.modeBridge.isEnabled === true) {
+        if (this.announced) this.scheduleModeSync()
+        else this.pendingPreAnnounceModeSync = true
+      }
+      return
+    }
+
+    const id = stringProp(ev, 'id')
     if (!id) {
       return
     }
+    const isAskFormInput = method === 'input' && stringProp(ev, 'title') === ASK_FORM_INPUT_TITLE
+
     // A dialog for a session the client doesn't know yet would be rejected. Other requests only emit
     // updates, which are held until then in pi's order.
-    if ((method === 'select' || method === 'confirm') && !this.announced) {
+    if ((method === 'select' || method === 'confirm' || isAskFormInput) && !this.announced) {
       await this.announcedSignal.promise
       if (this.disposed || this.terminalError) return
     }
@@ -1475,6 +1618,11 @@ export class PiAcpSession {
 
     if (method === 'confirm') {
       await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id))
+      return
+    }
+
+    if (isAskFormInput) {
+      await this.handleAskUserQuestionForm(ev, id)
       return
     }
 
@@ -1543,6 +1691,51 @@ export class PiAcpSession {
     const confirmed = selected.outcome.optionId === 'yes'
     await this.proc.sendExtensionUiResponse({ id, confirmed })
     return confirmed
+  }
+
+  private async handleAskUserQuestionForm(ev: PiRpcEvent, id: string): Promise<void> {
+    if (!this.supportsFormElicitation || typeof this.conn.unstable_createElicitation !== 'function') {
+      await this.proc.sendExtensionUiResponse({ id, value: ASK_FORM_FALLBACK_TOKEN })
+      return
+    }
+
+    const request = buildAskUserQuestionElicitationRequest({
+      sessionId: this.sessionId,
+      toolCallId: this.activeAskToolCallId,
+      rawPayload: stringProp(ev, 'placeholder')
+    })
+    if (!request) {
+      await this.proc.sendExtensionUiResponse({ id, value: ASK_FORM_FALLBACK_TOKEN })
+      return
+    }
+
+    await this.withToolCallsHeldForDialog(async () => {
+      await this.flushEmits()
+      try {
+        const res = await this.conn.unstable_createElicitation(request)
+        if (res.action === 'accept') {
+          await this.proc.sendExtensionUiResponse({
+            id,
+            value: JSON.stringify({ action: 'accept', content: res.content ?? {} })
+          })
+          return true
+        }
+        if (res.action === 'decline') {
+          await this.proc.sendExtensionUiResponse({ id, value: JSON.stringify({ action: 'decline' }) })
+          return false
+        }
+        await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+        return false
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code === -32601) {
+          this.supportsFormElicitation = false
+          await this.proc.sendExtensionUiResponse({ id, value: ASK_FORM_FALLBACK_TOKEN })
+          return true
+        }
+        await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+        return false
+      }
+    })
   }
 
   private async requestExtensionPermission(

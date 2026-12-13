@@ -26,7 +26,9 @@ function resourceFixture(t: TestContext) {
     rmSync(root, { recursive: true, force: true })
   })
   const files = [
+    [join(defaultAgent, 'settings.json'), '{"quietStartup":false}'],
     [join(defaultAgent, 'extensions', 'default-extension.ts'), ''],
+    [join(customAgent, 'settings.json'), '{"quietStartup":false}'],
     [join(customAgent, 'extensions', 'custom-extension.js'), '']
   ]
   for (const [path, content] of files) {

@@ -20,7 +20,11 @@ test('PiAcpAgent: startup info includes project-level packages from .pi/settings
 
   // Create a fake global agent dir (empty settings)
   const agentDir = mkdtempSync(join(tmpdir(), 'pi-acp-global-'))
-  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ packages: ['npm:global-ext'] }), 'utf-8')
+  writeFileSync(
+    join(agentDir, 'settings.json'),
+    JSON.stringify({ quietStartup: false, packages: ['npm:global-ext'] }),
+    'utf-8'
+  )
   process.env.PI_CODING_AGENT_DIR = agentDir
 
   // Create a fake project dir with .pi/settings.json containing packages

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { PiAcpSession } from '../../src/acp/session.js'
+import { ASK_FORM_FALLBACK_TOKEN, ASK_FORM_INPUT_TITLE, PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -1531,4 +1531,229 @@ test('PiAcpSession: cancelled turn still reports cancelled after usage publish',
     conn.updates.filter(u => u.update.sessionUpdate === 'usage_update').map(u => u.update),
     [{ sessionUpdate: 'usage_update', used: 42, size: 100 }]
   )
+})
+
+test('PiAcpSession: setStatus updates modeBridge without sending extension_ui_response', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  let modeChanges = 0
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    onModeChanged: () => {
+      modeChanges++
+    }
+  })
+  session.modeBridge.detectFromCommands([
+    { name: 'plan:on', description: '', source: 'extension' },
+    { name: 'plan:off', description: '', source: 'extension' }
+  ])
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'st-1',
+    method: 'setStatus',
+    statusKey: 'acp-mode',
+    statusText: 'plan'
+  })
+
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(session.modeBridge.activeMode, 'plan')
+  assert.equal(proc.extensionUiResponses.length, 0)
+  assert.equal(modeChanges, 1)
+})
+
+test('PiAcpSession: bridges ask_user_question form to unstable_createElicitation when client supports it', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  conn.elicitationHandler = async () => ({
+    action: 'accept',
+    content: { q_0: '4-5 days', q_1: ['Food', 'Museums'], q_1_other: 'Great Wall' }
+  })
+
+  new PiAcpSession({
+    sessionId: 's-elicit',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    supportsFormElicitation: true
+  })
+
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'tc-ask-1',
+    toolName: 'ask_user_question',
+    args: {}
+  })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-ask-1',
+    method: 'input',
+    title: ASK_FORM_INPUT_TITLE,
+    placeholder: JSON.stringify({
+      questions: [
+        {
+          header: 'Days',
+          question: 'How many days?',
+          multiSelect: false,
+          options: [
+            { label: '3 days', description: 'Fast' },
+            { label: '4-5 days', description: 'Balanced' }
+          ]
+        },
+        {
+          header: 'Prefs',
+          question: 'What do you like?',
+          multiSelect: true,
+          options: [{ label: 'Food' }, { label: 'Museums' }]
+        }
+      ]
+    })
+  })
+
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(conn.elicitationRequests.length, 1)
+  const req = conn.elicitationRequests[0] as any
+  assert.equal(req.mode, 'form')
+  assert.equal(req.toolCallId, 'tc-ask-1')
+  assert.equal(req.requestedSchema.properties.q_0.oneOf[0].description, 'Fast')
+  assert.equal(req.requestedSchema.properties.q_1.type, 'array')
+  assert.equal(req.requestedSchema.properties.q_1.items.anyOf[0].const, 'Food')
+  assert.equal(req.requestedSchema.properties.q_0_other.title, 'Other')
+
+  assert.equal(proc.extensionUiResponses.length, 1)
+  assert.deepEqual(JSON.parse((proc.extensionUiResponses[0] as any).value), {
+    action: 'accept',
+    content: { q_0: '4-5 days', q_1: ['Food', 'Museums'], q_1_other: 'Great Wall' }
+  })
+  assert.equal(
+    conn.updates.some(u => JSON.stringify(u).includes('not supported in ACP yet')),
+    false
+  )
+})
+
+test('PiAcpSession: ask_user_question form returns fallback token without form capability or on -32601', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's-no-form',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    supportsFormElicitation: false
+  })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-ask-no',
+    method: 'input',
+    title: ASK_FORM_INPUT_TITLE,
+    placeholder: JSON.stringify({ questions: [{ question: 'Q?', options: [{ label: 'A' }, { label: 'B' }] }] })
+  })
+
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-ask-no', value: ASK_FORM_FALLBACK_TOKEN }])
+
+  const conn32601 = new FakeAgentSideConnection()
+  conn32601.elicitationHandler = async () => {
+    const err = new Error('Method not found') as Error & { code?: number }
+    err.code = -32601
+    throw err
+  }
+  const proc2 = new FakePiRpcProcess()
+  new PiAcpSession({
+    sessionId: 's-32601',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc2 as any,
+    conn: asAgentConn(conn32601),
+    supportsFormElicitation: true
+  })
+
+  proc2.emit({
+    type: 'extension_ui_request',
+    id: 'ui-ask-err',
+    method: 'input',
+    title: ASK_FORM_INPUT_TITLE,
+    placeholder: JSON.stringify({ questions: [{ question: 'Q?', options: [{ label: 'A' }, { label: 'B' }] }] })
+  })
+
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(proc2.extensionUiResponses, [{ id: 'ui-ask-err', value: ASK_FORM_FALLBACK_TOKEN }])
+})
+
+test('PiAcpSession: flushes pre-announce mode sync on announce without duplicating early startup status', async () => {
+  // 1. Early status before detectFromCommands is captured in configOptions; announce must not emit extra sync.
+  const conn1 = new FakeAgentSideConnection()
+  const proc1 = new FakePiRpcProcess()
+  let modeChanges1 = 0
+  const s1 = new PiAcpSession({
+    sessionId: 's-early-status',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc1 as any,
+    conn: asAgentConn(conn1),
+    announced: false,
+    onModeChanged: () => {
+      modeChanges1++
+    }
+  })
+  proc1.emit({
+    type: 'extension_ui_request',
+    id: 'st-early',
+    method: 'setStatus',
+    statusKey: 'acp-mode',
+    statusText: 'plan'
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  s1.modeBridge.detectFromCommands([
+    { name: 'plan:on', description: '', source: 'extension' },
+    { name: 'plan:off', description: '', source: 'extension' }
+  ])
+  s1.announce()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(s1.modeBridge.activeMode, 'plan')
+  assert.equal(modeChanges1, 0)
+
+  // 2. External setStatus arriving after detectFromCommands but before announce() flushes on announce().
+  const conn2 = new FakeAgentSideConnection()
+  const proc2 = new FakePiRpcProcess()
+  let modeChanges2 = 0
+  const s2 = new PiAcpSession({
+    sessionId: 's-between-status',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc2 as any,
+    conn: asAgentConn(conn2),
+    announced: false,
+    onModeChanged: () => {
+      modeChanges2++
+    }
+  })
+  s2.modeBridge.detectFromCommands([
+    { name: 'plan:on', description: '', source: 'extension' },
+    { name: 'plan:off', description: '', source: 'extension' }
+  ])
+  proc2.emit({
+    type: 'extension_ui_request',
+    id: 'st-between',
+    method: 'setStatus',
+    statusKey: 'acp-mode',
+    statusText: 'plan'
+  })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(modeChanges2, 0)
+
+  s2.announce()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(s2.modeBridge.activeMode, 'plan')
+  assert.equal(modeChanges2, 1)
 })

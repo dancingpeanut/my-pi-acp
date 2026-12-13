@@ -80,3 +80,52 @@ test('PiAcpAgent: quietStartup=true and update checks disabled suppress startup 
     else process.env.PI_SKIP_VERSION_CHECK = prevSkipVersionCheck
   }
 })
+
+test('PiAcpAgent: suppresses startup info by default when quietStartup is omitted', async () => {
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-default-quiet-'))
+  process.env.PI_CODING_AGENT_DIR = dir
+
+  const realSetTimeout = globalThis.setTimeout
+  ;(globalThis as any).setTimeout = () => 0 as any
+
+  try {
+    const conn = new FakeAgentSideConnection()
+    let setStartupInfoCalled = false
+    const session = {
+      sessionId: 's-default-quiet',
+      cwd: process.cwd(),
+      proc: {
+        async getAvailableThinkingLevels() {
+          return ['low', 'medium', 'high']
+        },
+        async getAvailableModels() {
+          return { models: [{ provider: 'test', id: 'model', name: 'model' }] }
+        },
+        async getState() {
+          return { thinkingLevel: 'medium', model: { provider: 'test', id: 'model' } }
+        }
+      },
+      setStartupInfo(_text: string) {
+        setStartupInfoCalled = true
+      },
+      sendStartupInfoIfPending() {},
+      announce() {}
+    }
+
+    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    ;(agent as any).sessions = new FakeSessions(session) as any
+
+    const res = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
+    assert.equal(res?._meta?.piAcp?.startupInfo ?? null, null)
+    assert.equal(setStartupInfoCalled, false)
+  } finally {
+    ;(globalThis as any).setTimeout = realSetTimeout
+    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -71,8 +71,8 @@ export function getEnableSkillCommands(cwd: string): boolean {
 }
 
 /**
- * Mirror pi's quietStartup setting: if true, pi suppresses the verbose startup prelude.
- * We use it to decide whether to synthesize + emit our own "startup info" message.
+ * Read pi's `quietStartup` setting, defaulting to `true` when unset so new ACP sessions suppress
+ * the verbose startup prelude unless `quietStartup: false` is explicitly configured.
  */
 export function getQuietStartup(cwd: string): boolean {
   const merged = getMergedSettings(cwd)
@@ -84,5 +84,5 @@ export function getQuietStartup(cwd: string): boolean {
   const legacy = (merged as any).quietStart
   if (typeof legacy === 'boolean') return legacy
 
-  return false
+  return true
 }

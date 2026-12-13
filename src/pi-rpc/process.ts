@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
+import { resolveBuiltinPlanExtensionPath } from './builtin-extension.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
 
 export class PiRpcSpawnError extends Error {
@@ -45,7 +46,7 @@ function writeStderr(text: string): void {
   }
 }
 
-function stripAnsi(s: string): string {
+export function stripAnsi(s: string): string {
   // Basic ANSI escape stripping (colors, cursor movement, etc.)
   return s.replace(ANSI_ESCAPE_REGEX, '')
 }
@@ -258,6 +259,8 @@ export class PiRpcProcess {
     // Keep extensions + prompt templates enabled because ACP users may rely on them
     // (e.g. MCP extensions, prompt templates for workflows).
     const args = ['--mode', 'rpc', '--no-themes']
+    const builtinPlanExtension = resolveBuiltinPlanExtensionPath()
+    if (builtinPlanExtension) args.push('--extension', builtinPlanExtension)
     if (params.sessionPath) args.push('--session', params.sessionPath)
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
@@ -383,6 +386,13 @@ export class PiRpcProcess {
     const disposition =
       res.data && typeof res.data === 'object' && 'disposition' in res.data ? res.data.disposition : undefined
     return disposition === 'started' || disposition === 'queued' || disposition === 'handled' ? disposition : undefined
+  }
+
+  async sendExtensionCommand(commandText: string): Promise<void> {
+    const disposition = await this.prompt(commandText)
+    if (disposition === 'started' || disposition === 'queued') {
+      throw new Error(`pi extension command was not handled: ${commandText}`)
+    }
   }
 
   async steer(message: string, images: unknown[] = []): Promise<void> {
