@@ -10,7 +10,8 @@ import {
   BUILTIN_AGENTS,
   DEFAULT_SUBAGENT_NAME,
   discoverAgents,
-  resolvePiAgentDir,
+  discoverUserAgents,
+  formatAgentList,
   type AgentConfig,
   type AgentScope
 } from './subagent-agents.js'
@@ -236,7 +237,8 @@ const SUBAGENT_PARAMETERS: Record<string, unknown> = {
     agentScope: {
       type: 'string',
       enum: ['user', 'project', 'both'],
-      description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.'
+      description:
+        'Optional scope for custom agent definitions (default: "user"). Only pass "both" or "project" when explicitly targeting repo-local agents.'
     },
     confirmProjectAgents: {
       type: 'boolean',
@@ -1062,6 +1064,24 @@ function normalizeTaskItems(
   return { items }
 }
 
+function buildSubagentToolDescription(userAgents: readonly AgentConfig[]): string {
+  let availability: string
+  if (userAgents.length === 0) {
+    availability = `Available agents: "${DEFAULT_SUBAGENT_NAME}" (built-in; no custom user agents configured). Omit "agent" or pass "${DEFAULT_SUBAGENT_NAME}" directly—do not search ~/.pi or .pi directories for agent files.`
+  } else {
+    const listed = formatAgentList([...userAgents], 8)
+    const extra = listed.remaining > 0 ? ` (+${listed.remaining} more)` : ''
+    availability = `Available agents: ${DEFAULT_SUBAGENT_NAME} (builtin); ${listed.text}${extra}. Omit "agent" for "${DEFAULT_SUBAGENT_NAME}"—do not search ~/.pi or .pi directories for agent files unless explicitly asked.`
+  }
+
+  return [
+    'Delegate tasks to isolated subagents (provided by the pi-acp built-in subagent extension).',
+    'Modes: single ({ agent?, task }), parallel ({ tasks: [...] }), chain ({ chain: [...] } with {previous} placeholder).',
+    availability,
+    'Supports optional per-call or per-task model ("provider/id"), thinking (off|minimal|low|medium|high|xhigh|max), tools, and systemPrompt overrides; omitted model/thinking inherit current session defaults.'
+  ].join(' ')
+}
+
 export function registerSubagentExtension(pi: SubagentExtensionAPI, runtimeDeps?: SubagentRuntimeDeps): void {
   const baseEnv = runtimeDeps?.env ?? process.env
   if (baseEnv[PI_ACP_SUBAGENT_ENV] === '1') return
@@ -1071,7 +1091,7 @@ export function registerSubagentExtension(pi: SubagentExtensionAPI, runtimeDeps?
     REGISTERED_EVENT_BUSES.add(pi.events)
   }
 
-  const userAgentsDir = join(resolvePiAgentDir(baseEnv), 'agents')
+  const startupUserAgents = discoverUserAgents(baseEnv)
 
   pi.on('tool_result', event => {
     if (event.toolName !== SUBAGENT_TOOL_NAME) return
@@ -1082,15 +1102,8 @@ export function registerSubagentExtension(pi: SubagentExtensionAPI, runtimeDeps?
   pi.registerTool({
     name: SUBAGENT_TOOL_NAME,
     label: 'Subagent',
-    description: [
-      'Delegate tasks to specialized or general-purpose subagents with isolated context windows.',
-      'Modes: single ({ agent?, task }), parallel ({ tasks: [...] }), chain ({ chain: [...] } with {previous} placeholder).',
-      `Built-in agent "${DEFAULT_SUBAGENT_NAME}" is always available (omit agent or pass "${DEFAULT_SUBAGENT_NAME}" when no custom .md agent is needed).`,
-      'Supports optional per-call or per-task model, thinking (off|minimal|low|medium|high|xhigh|max), tools, and systemPrompt overrides; omitted model/thinking inherit the current session defaults.',
-      `Default agent scope is "user" (from ${userAgentsDir}).`,
-      'To enable project-local agents in .pi/agents, set agentScope: "both" (or "project").'
-    ].join(' '),
-    promptSnippet: 'Delegate focused tasks to specialized or general-purpose subagents (single, parallel, or chain)',
+    description: buildSubagentToolDescription(startupUserAgents),
+    promptSnippet: `Delegate focused tasks to isolated subagents (default: built-in "${DEFAULT_SUBAGENT_NAME}"; single, parallel, or chain)`,
     parameters: SUBAGENT_PARAMETERS,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<SubagentToolResult> {

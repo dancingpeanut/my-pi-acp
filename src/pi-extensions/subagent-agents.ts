@@ -135,7 +135,7 @@ function loadAgentsFromDir(dir: string, source: 'user' | 'project'): AgentConfig
 
   let entries: Dirent[]
   try {
-    entries = readdirSync(dir, { withFileTypes: true })
+    entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
   } catch {
     return agents
   }
@@ -197,15 +197,19 @@ export function findNearestProjectAgentsDir(cwd: string): string | null {
   }
 }
 
+export function discoverUserAgents(env: NodeJS.ProcessEnv = process.env): AgentConfig[] {
+  const userDir = join(resolvePiAgentDir(env), 'agents')
+  return loadAgentsFromDir(userDir, 'user')
+}
+
 export function discoverAgents(
   cwd: string,
   scope: AgentScope,
   env: NodeJS.ProcessEnv = process.env
 ): AgentDiscoveryResult {
-  const userDir = join(resolvePiAgentDir(env), 'agents')
-  const projectAgentsDir = findNearestProjectAgentsDir(cwd)
+  const projectAgentsDir = scope === 'user' ? null : findNearestProjectAgentsDir(cwd)
 
-  const userAgents = scope === 'project' ? [] : loadAgentsFromDir(userDir, 'user')
+  const userAgents = scope === 'project' ? [] : discoverUserAgents(env)
   const projectAgents = scope === 'user' || !projectAgentsDir ? [] : loadAgentsFromDir(projectAgentsDir, 'project')
 
   const agentMap = new Map<string, AgentConfig>()

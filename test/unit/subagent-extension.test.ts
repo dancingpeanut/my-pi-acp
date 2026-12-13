@@ -181,6 +181,9 @@ function createSubagentHarness(opts: {
   return {
     sharedEvents,
     spawnCalls,
+    getToolDescription() {
+      return tools.get(SUBAGENT_TOOL_NAME)?.description ?? ''
+    },
     async initPlanSession() {
       for (const h of planLifecycle.get('session_start') ?? []) {
         await h({}, planCtx)
@@ -661,6 +664,36 @@ test('subagent extension: decodes split UTF-8 chunks, bounds stderr, validates e
     assert.equal(headlessProject.isError, true)
     assert.match(headlessProject.content[0].text, /UI is unavailable/)
     assert.equal(h.spawnCalls.length, 2)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('subagent extension: tool description lists startup agents cleanly without baiting directory probes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'subagent-desc-test-'))
+  try {
+    const cwd = join(root, 'workspace')
+    const emptyAgentDir = join(root, 'empty-home')
+    const populatedAgentDir = join(root, 'populated-home')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(emptyAgentDir, { recursive: true })
+    mkdirSync(join(populatedAgentDir, 'agents'), { recursive: true })
+    writeFileSync(
+      join(populatedAgentDir, 'agents', 'scout.md'),
+      ['---', 'name: scout', 'description: Fast codebase recon', '---', 'Recon'].join('\n')
+    )
+
+    const emptyH = createSubagentHarness({ cwd, agentDir: emptyAgentDir, onSpawn() {} })
+    const emptyDesc = emptyH.getToolDescription()
+    assert.equal(emptyDesc.includes(emptyAgentDir), false)
+    assert.match(emptyDesc, /pi-acp built-in subagent extension/)
+    assert.match(emptyDesc, /no custom user agents configured/)
+    assert.match(emptyDesc, /do not search/)
+
+    const populatedH = createSubagentHarness({ cwd, agentDir: populatedAgentDir, onSpawn() {} })
+    const populatedDesc = populatedH.getToolDescription()
+    assert.equal(populatedDesc.includes(populatedAgentDir), false)
+    assert.match(populatedDesc, /scout \(user\): Fast codebase recon/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
