@@ -21,13 +21,15 @@ export const PLAN_CONTEXT_CUSTOM_TYPE = 'acp-plan-mode-context'
 export const PLAN_EXIT_CONTEXT_CUSTOM_TYPE = 'acp-plan-mode-exit-context'
 export const ASK_USER_QUESTION_TOOL_NAME = 'ask_user_question'
 export const EXIT_PLAN_MODE_TOOL_NAME = 'exit_plan_mode'
-export const EXECUTE_PLAN_BYPASS_OPTION = 'Approve & execute (Bypass)'
+export const EXECUTE_PLAN_ACCEPT_EDITS_OPTION = 'Approve & execute (Accept Edits)'
+export const EXECUTE_PLAN_BYPASS_OPTION = 'Approve & execute (Bypass Permissions)'
 export const EXECUTE_PLAN_OPTION = EXECUTE_PLAN_BYPASS_OPTION
 export const EXECUTE_PLAN_ASK_OPTION = 'Approve & execute (Ask before writes)'
 export const STAY_IN_PLAN_OPTION = 'No, stay in Plan mode'
 export const ALLOW_ONCE_OPTION = 'Allow once'
 export const ALLOW_EXTERNAL_DIR_OPTION = 'Allow directory for session'
-export const ALLOW_SESSION_BYPASS_OPTION = 'Allow all (switch to Bypass)'
+export const ALLOW_ACCEPT_EDITS_OPTION = 'Allow workspace edits (Accept Edits)'
+export const ALLOW_SESSION_BYPASS_OPTION = 'Allow all (Bypass Permissions)'
 export const REJECT_ACTION_OPTION = 'No, reject'
 export const CANCEL_QUESTION_OPTION = 'Cancel — reply in chat instead'
 export const ASK_FORM_INPUT_TITLE = '__pi_acp_ask_user_question_v1__'
@@ -377,7 +379,7 @@ function foldFormAnswers(
 }
 
 export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
-  let mode: PlanExecutionMode = 'bypass'
+  let mode: PlanExecutionMode = 'bypassPermissions'
   let planFilePath: string | undefined
   let allowedDirs: string[] = []
   let planReminderSentInMode = false
@@ -455,9 +457,12 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
       return `Current mode: Plan (read-only; plan file: ${ensurePlanFilePath(ctx)})`
     }
     if (mode === 'ask') {
-      return 'Current mode: Ask (confirm before writes/mutations)'
+      return 'Current mode: Ask (auto-read workspace; confirm writes, commands, and external paths)'
     }
-    return 'Current mode: Bypass (full access)'
+    if (mode === 'acceptEdits') {
+      return 'Current mode: Accept Edits (auto-read/write workspace; confirm commands and external paths)'
+    }
+    return 'Current mode: Bypass Permissions (allow all without prompts)'
   }
 
   function withAskApprovalLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -470,33 +475,40 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   }
 
   function requestAskApproval(
-    promptTitle: string,
-    rejectReason: string,
-    headlessReason: string,
+    params: {
+      promptTitle: string
+      rejectReason: string
+      headlessReason: string
+      allowInAcceptEdits?: boolean
+    },
     ctx: PiExtensionContext
   ): Promise<{ block?: boolean; reason?: string } | void> {
     return withAskApprovalLock(async () => {
-      if (mode !== 'ask') return
+      if (mode === 'bypassPermissions') return
+      if (params.allowInAcceptEdits && mode === 'acceptEdits') return
       if (!ctx.hasUI) {
-        return { block: true, reason: headlessReason }
+        return { block: true, reason: params.headlessReason }
       }
       if (ctx.signal?.aborted) {
-        return { block: true, reason: rejectReason }
+        return { block: true, reason: params.rejectReason }
       }
-      const choice = await ctx.ui.select(
-        promptTitle,
-        [ALLOW_ONCE_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION],
-        ctx.signal ? { signal: ctx.signal } : undefined
-      )
+      const options = params.allowInAcceptEdits
+        ? [ALLOW_ONCE_OPTION, ALLOW_ACCEPT_EDITS_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION]
+        : [ALLOW_ONCE_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION]
+      const choice = await ctx.ui.select(params.promptTitle, options, ctx.signal ? { signal: ctx.signal } : undefined)
       if (ctx.signal?.aborted) {
-        return { block: true, reason: rejectReason }
+        return { block: true, reason: params.rejectReason }
       }
       if (choice === ALLOW_ONCE_OPTION) return
-      if (choice === ALLOW_SESSION_BYPASS_OPTION) {
-        setMode('bypass', ctx, { notify: false })
+      if (choice === ALLOW_ACCEPT_EDITS_OPTION && params.allowInAcceptEdits) {
+        setMode('acceptEdits', ctx, { notify: false })
         return
       }
-      return { block: true, reason: rejectReason }
+      if (choice === ALLOW_SESSION_BYPASS_OPTION) {
+        setMode('bypassPermissions', ctx, { notify: false })
+        return
+      }
+      return { block: true, reason: params.rejectReason }
     })
   }
 
@@ -512,6 +524,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
     ctx: PiExtensionContext
   ): Promise<{ block?: boolean; reason?: string } | void> {
     return withAskApprovalLock(async () => {
+      if (mode === 'bypassPermissions') return
       if (params.recheck()) return
       if (!ctx.hasUI) {
         return { block: true, reason: params.headlessReason }
@@ -536,7 +549,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   }
 
   // Keep the declared tool list and system prompt constant across mode switches (and never
-  // filter prior context messages) so providers retain their prefix prompt cache across Ask ↔ Bypass ↔ Plan.
+  // filter prior context messages) so providers retain their prefix prompt cache across all modes.
   function setMode(
     nextMode: PlanExecutionMode,
     ctx: PiExtensionContext,
@@ -573,14 +586,23 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         mode === 'plan'
           ? `Plan mode enabled (plan file: ${ensurePlanFilePath(ctx)}).`
           : mode === 'ask'
-            ? 'Ask mode enabled (confirm before file writes and mutating commands).'
-            : 'Bypass mode enabled (full tool access).'
+            ? 'Ask mode enabled (auto-read workspace; confirm writes, commands, and external paths).'
+            : mode === 'acceptEdits'
+              ? 'Accept Edits mode enabled (auto-read/write workspace; confirm commands and external paths).'
+              : 'Bypass Permissions mode enabled (allow all without prompts).'
       ctx.ui.notify(msg, 'info')
     }
   }
 
   function restoreFromBranch(ctx: PiExtensionContext): void {
-    mode = pi.getFlag('plan') === true ? 'plan' : pi.getFlag('ask') === true ? 'ask' : 'bypass'
+    mode =
+      pi.getFlag('plan') === true
+        ? 'plan'
+        : pi.getFlag('ask') === true
+          ? 'ask'
+          : pi.getFlag('accept-edits') === true
+            ? 'acceptEdits'
+            : 'bypassPermissions'
     planFilePath = undefined
     allowedDirs = []
     planReminderSentInMode = false
@@ -600,8 +622,15 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
 
       if (entry.type !== 'custom' || entry.customType !== PLAN_ENTRY_TYPE) continue
       const data = entry.data as PersistedPlanState | undefined
-      if (data?.mode === 'ask' || data?.mode === 'bypass' || data?.mode === 'plan') {
+      if (
+        data?.mode === 'ask' ||
+        data?.mode === 'acceptEdits' ||
+        data?.mode === 'bypassPermissions' ||
+        data?.mode === 'plan'
+      ) {
         mode = data.mode
+      } else if (data?.mode === 'bypass') {
+        mode = 'bypassPermissions'
       }
       if (typeof data?.planFilePath === 'string' && data.planFilePath.trim()) {
         planFilePath = data.planFilePath.trim()
@@ -629,7 +658,13 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.registerFlag('ask', {
-    description: 'Start in Ask mode (confirm before writes and mutating commands)',
+    description: 'Start in Ask mode (auto-read workspace; confirm writes, commands, and external paths)',
+    type: 'boolean',
+    default: false
+  })
+
+  pi.registerFlag('accept-edits', {
+    description: 'Start in Accept Edits mode (auto-read/write workspace; confirm commands and external paths)',
     type: 'boolean',
     default: false
   })
@@ -642,16 +677,23 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.registerCommand('plan:off', {
-    description: 'Switch to native Bypass mode (full tool access)',
+    description: 'Switch to Bypass Permissions mode (allow all without prompts)',
     handler: async (_args, ctx) => {
-      setMode('bypass', ctx, { notify: false })
+      setMode('bypassPermissions', ctx, { notify: false })
     }
   })
 
   pi.registerCommand('mode:ask', {
-    description: 'Switch to Ask mode (confirm before writes and mutating commands)',
+    description: 'Switch to Ask mode (auto-read workspace; confirm writes, commands, and external paths)',
     handler: async (_args, ctx) => {
       setMode('ask', ctx, { notify: false })
+    }
+  })
+
+  pi.registerCommand('mode:accept-edits', {
+    description: 'Switch to Accept Edits mode (auto-read/write workspace; confirm commands and external paths)',
+    handler: async (_args, ctx) => {
+      setMode('acceptEdits', ctx, { notify: false })
     }
   })
 
@@ -663,30 +705,34 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.registerCommand('plan', {
-    description: 'Toggle or set execution mode (/plan [on|off|ask|status])',
+    description: 'Toggle or set execution mode (/plan [on|off|ask|accept-edits|bypass|status])',
     handler: async (args, ctx) => {
       const arg = args.trim().toLowerCase()
       if (!arg) {
-        setMode(mode === 'plan' ? 'bypass' : 'plan', ctx, { notify: true })
+        setMode(mode === 'plan' ? 'bypassPermissions' : 'plan', ctx, { notify: true })
         return
       }
       if (arg === 'on' || arg === 'plan') {
         setMode('plan', ctx, { notify: true })
         return
       }
-      if (arg === 'off' || arg === 'bypass') {
-        setMode('bypass', ctx, { notify: true })
+      if (arg === 'off' || arg === 'bypass' || arg === 'bypasspermissions' || arg === 'bypass-permissions') {
+        setMode('bypassPermissions', ctx, { notify: true })
         return
       }
       if (arg === 'ask') {
         setMode('ask', ctx, { notify: true })
         return
       }
+      if (arg === 'accept-edits' || arg === 'acceptedits' || arg === 'accept_edits') {
+        setMode('acceptEdits', ctx, { notify: true })
+        return
+      }
       if (arg === 'status') {
         ctx.ui.notify(formatStatusSummary(ctx), 'info')
         return
       }
-      ctx.ui.notify('Usage: /plan [on|off|ask|status]', 'info')
+      ctx.ui.notify('Usage: /plan [on|off|ask|accept-edits|bypass|status]', 'info')
     }
   })
 
@@ -861,14 +907,14 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
     name: EXIT_PLAN_MODE_TOOL_NAME,
     label: 'exit_plan_mode',
     description:
-      'Present the saved plan markdown file for user approval and switch from Plan mode to Bypass or Ask mode when approved.',
+      'Present the saved plan markdown file for user approval and switch from Plan mode to Accept Edits, Bypass Permissions, or Ask mode when approved.',
     promptSnippet: 'Submit the saved plan file for user approval to exit Plan mode',
     parameters: EXIT_PLAN_MODE_PARAMETERS,
     exposure: 'model-only',
     executionMode: 'sequential',
     async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<PiToolResult> {
       if (mode !== 'plan') {
-        const currentLabel = mode === 'ask' ? 'Ask' : 'Bypass'
+        const currentLabel = mode === 'ask' ? 'Ask' : mode === 'acceptEdits' ? 'Accept Edits' : 'Bypass Permissions'
         return textResult(`Already in ${currentLabel} mode (Plan mode is not active). Continue executing.`, {
           details: { alreadyExited: true, mode }
         })
@@ -899,22 +945,30 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
       const title = `Plan ready at ${currentPlanFile}${summaryLine} — approve and choose execution mode:`
       const choice = await ctx.ui.select(
         title,
-        [EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
+        [EXECUTE_PLAN_ACCEPT_EDITS_OPTION, EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
         signal ? { signal } : undefined
       )
 
-      if (!signal?.aborted && choice === EXECUTE_PLAN_BYPASS_OPTION) {
-        setMode('bypass', ctx, { notify: false, exitedViaTool: true })
+      if (!signal?.aborted && choice === EXECUTE_PLAN_ACCEPT_EDITS_OPTION) {
+        setMode('acceptEdits', ctx, { notify: false, exitedViaTool: true })
         return textResult(
-          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Bypass mode is now active (full workspace tools enabled). Proceed to execute the plan step by step.`,
-          { details: { approved: true, mode: 'bypass', planFilePath: currentPlanFile } }
+          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Accept Edits mode is now active (workspace reads and edits are auto-allowed; mutating shell commands and external paths require confirmation). Proceed to execute the plan step by step.`,
+          { details: { approved: true, mode: 'acceptEdits', planFilePath: currentPlanFile } }
+        )
+      }
+
+      if (!signal?.aborted && choice === EXECUTE_PLAN_BYPASS_OPTION) {
+        setMode('bypassPermissions', ctx, { notify: false, exitedViaTool: true })
+        return textResult(
+          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Bypass Permissions mode is now active (all tools, commands, and paths enabled without prompts). Proceed to execute the plan step by step.`,
+          { details: { approved: true, mode: 'bypassPermissions', planFilePath: currentPlanFile } }
         )
       }
 
       if (!signal?.aborted && choice === EXECUTE_PLAN_ASK_OPTION) {
         setMode('ask', ctx, { notify: false, exitedViaTool: true })
         return textResult(
-          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Ask mode is now active (file writes and mutating shell commands will prompt for user confirmation). Execute the plan at \`${currentPlanFile}\` step by step.`,
+          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Ask mode is now active (file writes, mutating shell commands, and external paths will prompt for user confirmation). Execute the plan at \`${currentPlanFile}\` step by step.`,
           { details: { approved: true, mode: 'ask', planFilePath: currentPlanFile } }
         )
       }
@@ -938,6 +992,8 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.on('tool_call', async (event, ctx) => {
+    if (mode === 'bypassPermissions') return
+
     const cwd = ctx.cwd ?? process.cwd()
     const knownPlanFile = getKnownPlanFilePath(ctx)
     const sessionFilePath = ctx.sessionManager.getSessionFile?.()
@@ -991,7 +1047,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         }
         return {
           block: true,
-          reason: `Plan mode active: only the plan file \`${currentPlanFile}\` can be written or edited. Switch to Bypass or Ask mode to modify workspace files.`
+          reason: `Plan mode active: only the plan file \`${currentPlanFile}\` can be written or edited. Exit Plan mode to modify workspace files.`
         }
       }
 
@@ -1023,12 +1079,18 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         }
       }
 
+      if (mode === 'acceptEdits') return
+
       if (mode === 'ask') {
         const displayPath = targetPath || '(unknown path)'
         return await requestAskApproval(
-          `Allow ${event.toolName} on ${displayPath}?`,
-          `User rejected ${event.toolName} on ${displayPath} in Ask mode. Stop and ask the user how to proceed.`,
-          'Ask mode active: interactive UI is unavailable to approve file modifications. Switch to Bypass mode to allow unattended edits.',
+          {
+            promptTitle: `Allow ${event.toolName} on ${displayPath}?`,
+            rejectReason: `User rejected ${event.toolName} on ${displayPath} in Ask mode. Stop and ask the user how to proceed.`,
+            headlessReason:
+              'Ask mode active: interactive UI is unavailable to approve file modifications. Switch to Accept Edits or Bypass Permissions mode to allow unattended edits.',
+            allowInAcceptEdits: true
+          },
           ctx
         )
       }
@@ -1103,11 +1165,15 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         )
       }
 
-      if (mode === 'ask' && !bashCheck.safe) {
+      if (!bashCheck.safe) {
+        const modeLabel = mode === 'acceptEdits' ? 'Accept Edits' : 'Ask'
         return await requestAskApproval(
-          `Allow ${event.toolName}: ${preview}?`,
-          `User rejected ${event.toolName} command in Ask mode: ${preview}. Stop and ask the user how to proceed.`,
-          'Ask mode active: interactive UI is unavailable to approve mutating shell commands. Switch to Bypass mode to allow unattended execution.',
+          {
+            promptTitle: `Allow ${event.toolName}: ${preview}?`,
+            rejectReason: `User rejected ${event.toolName} command in ${modeLabel} mode: ${preview}. Stop and ask the user how to proceed.`,
+            headlessReason: `${modeLabel} mode active: interactive UI is unavailable to approve mutating shell commands. Switch to Bypass Permissions mode to allow unattended execution.`,
+            allowInAcceptEdits: false
+          },
           ctx
         )
       }
@@ -1196,18 +1262,26 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         : 'Plan ready — choose next action:'
     const choice = await ctx.ui.select(
       title,
-      [EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
+      [EXECUTE_PLAN_ACCEPT_EDITS_OPTION, EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
       ctx.signal ? { signal: ctx.signal } : undefined
     )
 
-    if (!ctx.signal?.aborted && (choice === EXECUTE_PLAN_BYPASS_OPTION || choice === EXECUTE_PLAN_ASK_OPTION)) {
-      const nextMode = choice === EXECUTE_PLAN_ASK_OPTION ? 'ask' : 'bypass'
+    if (
+      !ctx.signal?.aborted &&
+      (choice === EXECUTE_PLAN_ACCEPT_EDITS_OPTION ||
+        choice === EXECUTE_PLAN_BYPASS_OPTION ||
+        choice === EXECUTE_PLAN_ASK_OPTION)
+    ) {
+      const nextMode: PlanExecutionMode =
+        choice === EXECUTE_PLAN_ASK_OPTION
+          ? 'ask'
+          : choice === EXECUTE_PLAN_ACCEPT_EDITS_OPTION
+            ? 'acceptEdits'
+            : 'bypassPermissions'
       setMode(nextMode, ctx, { notify: false, exitedViaTool: true })
       const planRef = planExists ? ` saved at \`${currentPlanFile}\`` : ''
-      const followUp =
-        nextMode === 'ask'
-          ? `Approved. Plan mode exited (Ask mode active). Execute the plan${planRef} step by step.`
-          : `Approved. Plan mode exited (Bypass mode active). Execute the plan${planRef} step by step.`
+      const modeLabel = nextMode === 'ask' ? 'Ask' : nextMode === 'acceptEdits' ? 'Accept Edits' : 'Bypass Permissions'
+      const followUp = `Approved. Plan mode exited (${modeLabel} mode active). Execute the plan${planRef} step by step.`
       const draft: PiCustomMessageDraft = {
         type: 'custom_message',
         customType: PLAN_EXIT_CONTEXT_CUSTOM_TYPE,

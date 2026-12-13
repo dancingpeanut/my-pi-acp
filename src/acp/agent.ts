@@ -51,7 +51,7 @@ import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
-import { MODE_CONFIG_ID, isSessionExecutionMode } from './mode-bridge.js'
+import { MODE_CONFIG_ID, normalizeSessionExecutionMode } from './mode-bridge.js'
 import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
@@ -1294,14 +1294,15 @@ export class PiAcpAgent implements ACPAgent {
 
       await session.proc.setThinkingLevel(params.value)
     } else if (configId === MODE_CONFIG_ID) {
-      if (!isSessionExecutionMode(params.value)) {
+      const normalizedMode = normalizeSessionExecutionMode(params.value)
+      if (!normalizedMode) {
         throw RequestError.invalidParams(`Invalid mode: ${params.value}`)
       }
       const modeOption = await resolveModeOption(session)
       if (!modeOption) {
         throw RequestError.invalidParams(`Unknown config option: ${configId}`)
       }
-      await session.setExecutionMode(params.value)
+      await session.setExecutionMode(normalizedMode)
       includeLegacyModeUpdate = false
     } else {
       throw RequestError.invalidParams(`Unknown config option: ${configId}`)

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import acpPlanModeExtension, {
   ACP_MODE_STATUS_KEY,
+  ALLOW_ACCEPT_EDITS_OPTION,
   ALLOW_EXTERNAL_DIR_OPTION,
   ALLOW_ONCE_OPTION,
   ALLOW_SESSION_BYPASS_OPTION,
@@ -12,6 +13,7 @@ import acpPlanModeExtension, {
   ASK_FORM_INPUT_TITLE,
   ASK_USER_QUESTION_TOOL_NAME,
   CANCEL_QUESTION_OPTION,
+  EXECUTE_PLAN_ACCEPT_EDITS_OPTION,
   EXECUTE_PLAN_ASK_OPTION,
   EXECUTE_PLAN_BYPASS_OPTION,
   EXECUTE_PLAN_OPTION,
@@ -37,6 +39,7 @@ function createHarness(opts?: {
   allTools?: string[]
   planFlag?: boolean
   askFlag?: boolean
+  acceptEditsFlag?: boolean
   hasUI?: boolean
   branchEntries?: Array<{ type: string; customType?: string; data?: unknown }>
   inputResult?: string | undefined
@@ -120,6 +123,7 @@ function createHarness(opts?: {
     getFlag(name) {
       if (name === 'plan') return opts?.planFlag === true
       if (name === 'ask') return opts?.askFlag === true
+      if (name === 'accept-edits') return opts?.acceptEditsFlag === true
       return undefined
     },
     registerCommand(name, def) {
@@ -214,10 +218,12 @@ async function withTempPlansDir(fn: (plansDir: string, cwd: string) => Promise<v
 test('acp-plan-mode: option labels align with ACP permission option classification', () => {
   const rejectPattern = /^(?:no|cancel|reject|deny)\b/i
   assert.doesNotMatch(EXECUTE_PLAN_OPTION, rejectPattern)
+  assert.doesNotMatch(EXECUTE_PLAN_ACCEPT_EDITS_OPTION, rejectPattern)
   assert.doesNotMatch(EXECUTE_PLAN_BYPASS_OPTION, rejectPattern)
   assert.doesNotMatch(EXECUTE_PLAN_ASK_OPTION, rejectPattern)
   assert.doesNotMatch(ALLOW_ONCE_OPTION, rejectPattern)
   assert.doesNotMatch(ALLOW_EXTERNAL_DIR_OPTION, rejectPattern)
+  assert.doesNotMatch(ALLOW_ACCEPT_EDITS_OPTION, rejectPattern)
   assert.doesNotMatch(ALLOW_SESSION_BYPASS_OPTION, rejectPattern)
   assert.match(STAY_IN_PLAN_OPTION, /^No\b/i)
   assert.match(REJECT_ACTION_OPTION, /^No\b/i)
@@ -232,7 +238,7 @@ test('acp-plan-mode: keeps tool declarations and context history invariant for p
     assert.equal(h.tools.has(EXIT_PLAN_MODE_TOOL_NAME), true)
 
     await h.emit('session_start', {})
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
 
     await h.runCommand('plan:on')
     assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'plan' })
@@ -247,7 +253,7 @@ test('acp-plan-mode: keeps tool declarations and context history invariant for p
     assert.equal(h.appended.length, 1)
 
     await h.runCommand('plan:off')
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
     assert.equal(h.notifications.length, 0)
     assert.equal(h.getSetActiveToolsCallCount(), 0)
     assert.equal(h.appended.length, 2)
@@ -268,8 +274,12 @@ test('acp-plan-mode: /plan toggles with notifications and status includes plan f
     assert.match(h.notifications.at(-1)?.message ?? '', /Plan/)
     assert.ok((h.notifications.at(-1)?.message ?? '').includes(join(plansDir, 'toggle-session.md')))
 
+    await h.runCommand('plan', 'accept-edits')
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
+    assert.match(h.notifications.at(-1)?.message ?? '', /Accept Edits mode enabled/)
+
     await h.runCommand('plan', 'off')
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
   })
 })
 
@@ -422,7 +432,7 @@ test('acp-plan-mode: exit_plan_mode requires saved plan file, switches to bypass
 
     const alreadyBypass = await h.callTool(EXIT_PLAN_MODE_TOOL_NAME, {})
     assert.equal(alreadyBypass.isError, undefined)
-    assert.match(alreadyBypass.content[0]?.text ?? '', /Already in Bypass mode/)
+    assert.match(alreadyBypass.content[0]?.text ?? '', /Already in Bypass Permissions mode/)
     assert.equal(h.selectCalls.length, 0)
 
     await h.runCommand('plan:on')
@@ -435,7 +445,7 @@ test('acp-plan-mode: exit_plan_mode requires saved plan file, switches to bypass
       plan: '## 每日行程\n- 第一天：故宫'
     })
     assert.equal(approved.isError, undefined)
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
     assert.match(readFileSync(join(plansDir, 'exit-tool.md'), 'utf8'), /故宫/)
 
     const noExitReminderAfterTool = await h.emit('before_agent_start', { messageType: 'user' })
@@ -469,13 +479,13 @@ test('acp-plan-mode: agent_before_settle fallback handles Chinese plans and writ
       }
     ])
 
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
     assert.deepEqual(settle1, {
       entries: [
         {
           type: 'custom_message',
           customType: PLAN_EXIT_CONTEXT_CUSTOM_TYPE,
-          content: 'Approved. Plan mode exited (Bypass mode active). Execute the plan step by step.',
+          content: 'Approved. Plan mode exited (Bypass Permissions mode active). Execute the plan step by step.',
           display: false
         }
       ],
@@ -492,13 +502,13 @@ test('acp-plan-mode: agent_before_settle fallback handles Chinese plans and writ
       { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Plan saved to file.' }] }
     ])
 
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
     assert.deepEqual(settle2, {
       entries: [
         {
           type: 'custom_message',
           customType: PLAN_EXIT_CONTEXT_CUSTOM_TYPE,
-          content: `Approved. Plan mode exited (Bypass mode active). Execute the plan saved at \`${expectedPlanFile}\` step by step.`,
+          content: `Approved. Plan mode exited (Bypass Permissions mode active). Execute the plan saved at \`${expectedPlanFile}\` step by step.`,
           display: false
         }
       ],
@@ -597,11 +607,17 @@ test('acp-plan-mode: ask mode gates writes/mutations interactively while auto-al
     const allowedWrite = await h.emit('tool_call', { toolName: 'write', input: { path: 'src/foo.ts' } })
     assert.equal(allowedWrite, undefined)
     assert.equal(h.selectCalls.length, 1)
-    assert.deepEqual(h.selectCalls[0].options, [ALLOW_ONCE_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION])
+    assert.deepEqual(h.selectCalls[0].options, [
+      ALLOW_ONCE_OPTION,
+      ALLOW_ACCEPT_EDITS_OPTION,
+      ALLOW_SESSION_BYPASS_OPTION,
+      REJECT_ACTION_OPTION
+    ])
 
     const allowedBash = await h.emit('tool_call', { toolName: 'bash', input: { command: 'npm test' } })
     assert.equal(allowedBash, undefined)
     assert.equal(h.selectCalls.length, 2)
+    assert.deepEqual(h.selectCalls[1].options, [ALLOW_ONCE_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION])
 
     const rejectedEdit = await h.emit('tool_call', { toolName: 'edit', input: { file_path: 'src/bar.ts' } })
     assert.equal(rejectedEdit?.block, true)
@@ -647,14 +663,51 @@ test('acp-plan-mode: ask mode "Allow all" serializes concurrent calls and switch
     assert.equal(await firstCall, undefined)
     assert.equal(await secondCall, undefined)
     assert.equal(h.selectCalls.length, 1)
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
 
-    // Switching between ask and bypass emits zero before_agent_start reminders and zero setActiveTools calls.
+    // Switching between ask, acceptEdits, and bypassPermissions emits zero reminders and zero setActiveTools calls.
     await h.runCommand('plan', 'ask')
+    assert.equal(await h.emit('before_agent_start', { messageType: 'user' }), undefined)
+    await h.runCommand('mode:accept-edits')
     assert.equal(await h.emit('before_agent_start', { messageType: 'user' }), undefined)
     await h.runCommand('plan:off')
     assert.equal(await h.emit('before_agent_start', { messageType: 'user' }), undefined)
     assert.equal(h.getSetActiveToolsCallCount(), 0)
+  })
+})
+
+test('acp-plan-mode: ask mode "Allow workspace edits" upgrades to acceptEdits and unblocks concurrent writes', async () => {
+  await withTempPlansDir(async (_plansDir, cwd) => {
+    let releaseFirst: ((choice: string | undefined) => void) | undefined
+    let notifyReady: (() => void) | undefined
+    const ready = new Promise<void>(resolve => {
+      notifyReady = resolve
+    })
+
+    const h = createHarness({
+      cwd,
+      sessionId: 'ask-to-accept-edits',
+      onSelect: (_title, _options, index) => {
+        assert.equal(index, 0)
+        notifyReady?.()
+        return new Promise<string | undefined>(res => {
+          releaseFirst = res
+        })
+      }
+    })
+    await h.emit('session_start', {})
+    await h.runCommand('mode:ask')
+
+    const call1 = h.emit('tool_call', { toolName: 'write', input: { path: 'a.ts' } })
+    await ready
+    const call2 = h.emit('tool_call', { toolName: 'edit', input: { path: 'b.ts' } })
+    assert.equal(h.selectCalls.length, 1)
+    releaseFirst?.(ALLOW_ACCEPT_EDITS_OPTION)
+
+    assert.equal(await call1, undefined)
+    assert.equal(await call2, undefined)
+    assert.equal(h.selectCalls.length, 1)
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
   })
 })
 
@@ -811,7 +864,7 @@ test('acp-plan-mode: agent_end still fires after successful ask_user_question or
     ])
     assert.equal(settle1?.continue, true)
     assert.equal(h.selectCalls.length, 1)
-    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypass' })
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
 
     // 2. Model calls exit_plan_mode before creating plan file -> gets missingPlanFile error,
     // then creates planFile and stops without calling exit_plan_mode again -> agent_before_settle still catches it.
@@ -882,7 +935,7 @@ test('acp-plan-mode: avoids spurious PLAN MODE EXITED reminder after clean exit 
     await h.runCommand('plan:off')
     assert.equal(await h.emit('before_agent_start', { messageType: 'user' }), undefined)
 
-    // Restoring a branch whose Plan reminder was already closed via PLAN_EXIT_CONTEXT does not emit on no-op toggle.
+    // Restoring a legacy persisted { mode: 'bypass' } entry maps cleanly to bypassPermissions.
     const restored = createHarness({
       cwd,
       sessionId: 'restored-closed',
@@ -893,6 +946,7 @@ test('acp-plan-mode: avoids spurious PLAN MODE EXITED reminder after clean exit 
       ]
     })
     await restored.emit('session_start', {})
+    assert.deepEqual(restored.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
     await restored.runCommand('plan:on')
     await restored.runCommand('plan:off')
     assert.equal(await restored.emit('before_agent_start', { messageType: 'user' }), undefined)
@@ -962,13 +1016,51 @@ test('acp-plan-mode: forwards AbortSignal to ask_user_question, exit_plan_mode, 
   })
 })
 
-test('acp-plan-mode: bypass mode auto-allows cwd, own plan/session read, and prompts on external paths', async () => {
+test('acp-plan-mode: bypassPermissions allows all tools, commands, and external paths without prompts', async () => {
   await withTempPlansDir(async (plansDir, cwd) => {
     const root = dirname(cwd)
     const externalDir = join(root, 'external-repo')
     const externalFile = join(externalDir, 'secret.txt')
-    const ownPlanFile = join(plansDir, 'bypass-boundary.md')
-    const ownSessionFile = join(root, 'sessions', 'bypass-boundary.jsonl')
+    const ownPlanFile = join(plansDir, 'bypass-all.md')
+    const ownSessionFile = join(root, 'sessions', 'bypass-all.jsonl')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(externalDir, { recursive: true })
+    mkdirSync(dirname(ownPlanFile), { recursive: true })
+    mkdirSync(dirname(ownSessionFile), { recursive: true })
+    writeFileSync(externalFile, 'secret\n', 'utf8')
+    writeFileSync(ownPlanFile, '# Plan\n', 'utf8')
+    writeFileSync(ownSessionFile, '{}\n', 'utf8')
+
+    // Even headless, bypassPermissions allows everything unconditionally with zero prompts.
+    const h = createHarness({
+      cwd,
+      sessionId: 'bypass-all',
+      sessionFile: ownSessionFile,
+      hasUI: false
+    })
+    await h.emit('session_start', {})
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'bypassPermissions' })
+
+    assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: 'src/index.ts' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: 'src/index.ts' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: externalFile } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: externalFile } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: ownSessionFile } }), undefined)
+    assert.equal(
+      await h.emit('tool_call', { toolName: 'bash', input: { command: `cat "${externalFile}" && rm -rf /tmp/x` } }),
+      undefined
+    )
+    assert.equal(h.selectCalls.length, 0)
+  })
+})
+
+test('acp-plan-mode: acceptEdits auto-reads/writes workspace and prompts on mutating shell and external paths', async () => {
+  await withTempPlansDir(async (plansDir, cwd) => {
+    const root = dirname(cwd)
+    const externalDir = join(root, 'external-repo')
+    const externalFile = join(externalDir, 'secret.txt')
+    const ownPlanFile = join(plansDir, 'accept-edits-boundary.md')
+    const ownSessionFile = join(root, 'sessions', 'accept-edits-boundary.jsonl')
     mkdirSync(cwd, { recursive: true })
     mkdirSync(externalDir, { recursive: true })
     mkdirSync(dirname(ownPlanFile), { recursive: true })
@@ -979,18 +1071,31 @@ test('acp-plan-mode: bypass mode auto-allows cwd, own plan/session read, and pro
 
     const h = createHarness({
       cwd,
-      sessionId: 'bypass-boundary',
+      sessionId: 'accept-edits-boundary',
       sessionFile: ownSessionFile,
-      selectResults: [REJECT_ACTION_OPTION, ALLOW_ONCE_OPTION, REJECT_ACTION_OPTION, REJECT_ACTION_OPTION]
+      selectResults: [
+        REJECT_ACTION_OPTION,
+        ALLOW_ONCE_OPTION,
+        REJECT_ACTION_OPTION,
+        REJECT_ACTION_OPTION,
+        ALLOW_ONCE_OPTION,
+        REJECT_ACTION_OPTION
+      ]
     })
     await h.emit('session_start', {})
+    await h.runCommand('mode:accept-edits')
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
+    assert.equal(h.commands.has('mode:accept-edits'), true)
 
-    // Inside cwd, own plan file, and read-only own session file are auto-allowed without prompting.
+    // Inside cwd, own plan file, read-only own session file, and read-only workspace shell are auto-allowed.
     assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: 'src/index.ts' } }), undefined)
     assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: 'src/index.ts' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'edit', input: { file_path: 'src/app.ts' } }), undefined)
     assert.equal(await h.emit('tool_call', { toolName: 'grep', input: { pattern: 'foo' } }), undefined)
     assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: ownPlanFile } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: ownPlanFile } }), undefined)
     assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: ownSessionFile } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'bash', input: { command: 'git status' } }), undefined)
     assert.equal(
       await h.emit('tool_call', { toolName: 'bash', input: { command: `cat "${ownSessionFile}"` } }),
       undefined
@@ -1006,16 +1111,59 @@ test('acp-plan-mode: bypass mode auto-allows cwd, own plan/session read, and pro
     assert.equal(allowedOnceRead, undefined)
 
     // External bash and writing to own sessionFile both prompt.
-    const rejectedBash = await h.emit('tool_call', { toolName: 'bash', input: { command: `cat "${externalFile}"` } })
-    assert.equal(rejectedBash?.block, true)
+    const rejectedExtBash = await h.emit('tool_call', {
+      toolName: 'bash',
+      input: { command: `cat "${externalFile}"` }
+    })
+    assert.equal(rejectedExtBash?.block, true)
 
     const rejectedSessionWrite = await h.emit('tool_call', { toolName: 'write', input: { path: ownSessionFile } })
     assert.equal(rejectedSessionWrite?.block, true)
-    assert.equal(h.selectCalls.length, 4)
+
+    // Non-read-only workspace bash prompts with Allow once / Bypass / Reject.
+    const allowedMutatingBash = await h.emit('tool_call', { toolName: 'bash', input: { command: 'npm test' } })
+    assert.equal(allowedMutatingBash, undefined)
+    assert.deepEqual(h.selectCalls[4]?.options, [ALLOW_ONCE_OPTION, ALLOW_SESSION_BYPASS_OPTION, REJECT_ACTION_OPTION])
+
+    const rejectedMutatingBash = await h.emit('tool_call', { toolName: 'powershell', input: { command: 'rm a.txt' } })
+    assert.equal(rejectedMutatingBash?.block, true)
+    assert.match(rejectedMutatingBash?.reason ?? '', /Accept Edits mode/)
+    assert.equal(h.selectCalls.length, 6)
+
+    // Plan exit (tool + agent_before_settle + manual switch) supports Accept Edits cleanly.
+    const planExitH = createHarness({
+      cwd,
+      sessionId: 'plan-to-accept-edits',
+      selectResults: [EXECUTE_PLAN_ACCEPT_EDITS_OPTION, EXECUTE_PLAN_ACCEPT_EDITS_OPTION]
+    })
+    await planExitH.emit('session_start', {})
+    await planExitH.runCommand('plan:on')
+    const exitRes = await planExitH.callTool(EXIT_PLAN_MODE_TOOL_NAME, {
+      summary: 'Accept Edits plan',
+      plan: '## Steps\n1. Edit code\n'
+    })
+    assert.equal(exitRes.isError, undefined)
+    assert.match(exitRes.content[0]?.text ?? '', /Accept Edits mode is now active/)
+    assert.deepEqual(planExitH.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
+
+    await planExitH.runCommand('plan:on')
+    await planExitH.emit('agent_start', {})
+    const settleRes = await planExitH.emitBeforeSettle([
+      { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '## Steps\n1. Edit code' }] }
+    ])
+    assert.equal(settleRes?.continue, true)
+    assert.deepEqual(planExitH.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
+    assert.match((settleRes?.entries?.[0] as { content?: string })?.content ?? '', /Accept Edits mode active/)
+
+    await planExitH.runCommand('plan:on')
+    await planExitH.emit('before_agent_start', { messageType: 'user' })
+    await planExitH.runCommand('mode:accept-edits')
+    const manualExitReminder = await planExitH.emit('before_agent_start', { messageType: 'user' })
+    assert.match(manualExitReminder?.message?.content ?? '', /Accept Edits mode is active/)
   })
 })
 
-test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, persists, and restores', async () => {
+test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, persists, and restores in acceptEdits', async () => {
   await withTempPlansDir(async (_plansDir, cwd) => {
     const root = dirname(cwd)
     const externalDir = join(root, 'shared-lib')
@@ -1031,6 +1179,7 @@ test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, 
     const h = createHarness({
       cwd,
       sessionId: 'ext-concurrent',
+      acceptEditsFlag: true,
       onSelect: (_title, _options, index) => {
         assert.equal(index, 0)
         notifyFirstReady?.()
@@ -1040,6 +1189,7 @@ test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, 
       }
     })
     await h.emit('session_start', {})
+    assert.deepEqual(h.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
 
     const call1 = h.emit('tool_call', { toolName: 'read', input: { path: join(externalDir, 'a.ts') } })
     await firstReady
@@ -1057,16 +1207,18 @@ test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, 
     )
     assert.equal(h.selectCalls.length, 1)
 
-    const persisted = h.appended.at(-1)?.data as { allowedDirs?: string[] } | undefined
+    const persisted = h.appended.at(-1)?.data as { mode?: string; allowedDirs?: string[] } | undefined
+    assert.equal(persisted?.mode, 'acceptEdits')
     assert.equal(persisted?.allowedDirs?.length, 1)
 
-    // Restoring from branch preserves allowedDirs without re-prompting.
+    // Restoring from branch preserves mode and allowedDirs without re-prompting.
     const restored = createHarness({
       cwd,
       sessionId: 'ext-concurrent',
       branchEntries: [{ type: 'custom', customType: PLAN_ENTRY_TYPE, data: persisted }]
     })
     await restored.emit('session_start', {})
+    assert.deepEqual(restored.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'acceptEdits' })
     assert.equal(
       await restored.emit('tool_call', { toolName: 'read', input: { path: join(externalDir, 'd.ts') } }),
       undefined
@@ -1075,7 +1227,7 @@ test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, 
   })
 })
 
-test('acp-plan-mode: external path gate interacts cleanly with Plan, Ask, headless, /add-dir, and env allowlist', async () => {
+test('acp-plan-mode: external path gate interacts cleanly with Plan, Ask, Accept Edits headless, /add-dir, and env allowlist', async () => {
   await withTempPlansDir(async (_plansDir, cwd) => {
     const root = dirname(cwd)
     const externalDir = join(root, 'external-docs')
@@ -1121,18 +1273,27 @@ test('acp-plan-mode: external path gate interacts cleanly with Plan, Ask, headle
     assert.equal(await askH.emit('tool_call', { toolName: 'write', input: { path: externalTxt } }), undefined)
     assert.equal(askH.selectCalls.length, 2)
 
-    // Headless fails closed even in Bypass mode.
-    const headless = createHarness({ cwd, sessionId: 'headless-ext', hasUI: false })
+    // Headless fails closed for external reads and mutating shell in acceptEdits mode.
+    const headless = createHarness({ cwd, sessionId: 'headless-ext', hasUI: false, acceptEditsFlag: true })
     await headless.emit('session_start', {})
+    assert.equal(await headless.emit('tool_call', { toolName: 'write', input: { path: 'local.ts' } }), undefined)
     const headlessRead = await headless.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
     assert.equal(headlessRead?.block, true)
     assert.match(headlessRead?.reason ?? '', /interactive UI is unavailable/)
+    const headlessBash = await headless.emit('tool_call', { toolName: 'bash', input: { command: 'npm test' } })
+    assert.equal(headlessBash?.block, true)
+    assert.match(headlessBash?.reason ?? '', /Accept Edits mode active/)
 
     // /add-dir manages session allowlist without touching LLM context or active tools, and PI_ACP_ALLOWED_DIRS works.
     const prevAllowed = process.env.PI_ACP_ALLOWED_DIRS
     process.env.PI_ACP_ALLOWED_DIRS = envDir
     try {
-      const cmdH = createHarness({ cwd, sessionId: 'add-dir-cmd', selectResult: REJECT_ACTION_OPTION })
+      const cmdH = createHarness({
+        cwd,
+        sessionId: 'add-dir-cmd',
+        acceptEditsFlag: true,
+        selectResult: REJECT_ACTION_OPTION
+      })
       await cmdH.emit('session_start', {})
       assert.equal(await cmdH.emit('tool_call', { toolName: 'read', input: { path: join(envDir, 'x.ts') } }), undefined)
 

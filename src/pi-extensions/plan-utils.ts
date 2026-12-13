@@ -3,7 +3,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 
-export type PlanExecutionMode = 'ask' | 'bypass' | 'plan'
+export type PlanExecutionMode = 'ask' | 'acceptEdits' | 'bypassPermissions' | 'plan'
 
 export interface BashSafetyResult {
   safe: boolean
@@ -145,13 +145,13 @@ export function checkPlanBashCommand(command: string): BashSafetyResult {
       if (!segment.trim() || !SAFE_SEGMENT_PATTERNS.some(pattern => pattern.test(segment))) {
         return {
           safe: false,
-          reason: `Plan mode: command not in read-only allowlist. Switch to Bypass or Ask mode to execute.\nBlocked: ${command}`
+          reason: `Plan mode: command not in read-only allowlist. Exit Plan mode to execute.\nBlocked: ${command}`
         }
       }
       if (UNSAFE_SEGMENT_FLAG_PATTERNS.some(pattern => pattern.test(segment))) {
         return {
           safe: false,
-          reason: `Plan mode: mutating command or flag blocked. Switch to Bypass or Ask mode to make changes.\nBlocked: ${command}`
+          reason: `Plan mode: mutating command or flag blocked. Exit Plan mode to make changes.\nBlocked: ${command}`
         }
       }
     }
@@ -688,22 +688,27 @@ Workflow:
 1. Explore the codebase with read-only tools as needed (for non-coding requests, inspect context only if relevant).
 2. If key requirements, scope, or preferences are ambiguous, call \`ask_user_question\` to clarify with structured choices before finalizing the plan.
 3. Save the complete, concise plan into \`${opts.planFilePath}\` using \`write\` (or \`edit\` to refine an existing plan). Include Context, concrete Steps (or itinerary/details), and Verification where applicable.
-4. Once \`${opts.planFilePath}\` is saved and ready for review, call \`exit_plan_mode\` to request user approval and switch to Bypass or Ask mode.
+4. Once \`${opts.planFilePath}\` is saved and ready for review, call \`exit_plan_mode\` to request user approval and choose an execution mode.
 
 Critical turn-ending rule:
 - Do NOT ask "Should I proceed?" or request plan approval in plain text.
 - Your Plan-mode turn must end by calling either \`ask_user_question\` (when clarification is needed) or \`exit_plan_mode\` (once the plan in \`${opts.planFilePath}\` is ready for approval). Do not stop with only plain text.`
 }
 
-export function buildBypassTransitionReminder(planFilePath?: string, nextMode: 'ask' | 'bypass' = 'bypass'): string {
+export function buildBypassTransitionReminder(
+  planFilePath?: string,
+  nextMode: 'ask' | 'acceptEdits' | 'bypassPermissions' = 'bypassPermissions'
+): string {
   const planNote = planFilePath
     ? `\nIf a plan was previously drafted at \`${planFilePath}\`, you may read it for reference while executing the user's request.`
     : ''
 
   const modeLine =
     nextMode === 'ask'
-      ? 'Plan mode is now off and Ask mode is active. Workspace edits and mutating commands are now allowed with user confirmation.'
-      : 'Plan mode is now off and Bypass mode is active. You have full access to all workspace tools again.'
+      ? 'Plan mode is now off and Ask mode is active. Workspace reads are auto-allowed; file edits, mutating commands, and external paths require user confirmation.'
+      : nextMode === 'acceptEdits'
+        ? 'Plan mode is now off and Accept Edits mode is active. Workspace file reads and edits are auto-allowed; mutating shell commands and external paths require confirmation.'
+        : 'Plan mode is now off and Bypass Permissions mode is active. You have full access to all tools, commands, and paths again.'
 
   return `[PLAN MODE EXITED]
 ${modeLine}${planNote}

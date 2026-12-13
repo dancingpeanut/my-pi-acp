@@ -190,13 +190,18 @@ test('buildPlanModeReminder and buildBypassTransitionReminder: reflect plan file
 
   const exitReminder = buildBypassTransitionReminder(planFilePath)
   assert.match(exitReminder, /\[PLAN MODE EXITED\]/)
-  assert.match(exitReminder, /Bypass mode is active/)
+  assert.match(exitReminder, /Bypass Permissions mode is active/)
   assert.match(exitReminder, /\/tmp\/plans\/s1\.md/)
+
+  const acceptEditsReminder = buildBypassTransitionReminder(planFilePath, 'acceptEdits')
+  assert.match(acceptEditsReminder, /\[PLAN MODE EXITED\]/)
+  assert.match(acceptEditsReminder, /Accept Edits mode is active/)
+  assert.match(acceptEditsReminder, /Workspace file reads and edits are auto-allowed/)
 
   const askExitReminder = buildBypassTransitionReminder(planFilePath, 'ask')
   assert.match(askExitReminder, /\[PLAN MODE EXITED\]/)
   assert.match(askExitReminder, /Ask mode is active/)
-  assert.match(askExitReminder, /with user confirmation/)
+  assert.match(askExitReminder, /user confirmation/)
 })
 
 test('extractPlanSteps: extracts numbered and bulleted steps across English and Chinese headings', () => {

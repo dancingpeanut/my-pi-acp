@@ -1,6 +1,6 @@
 # my-pi-acp 改造说明（相对原生 `svkozak/pi-acp`）
 
-本仓库基于上游 [`svkozak/pi-acp`](https://github.com/svkozak/pi-acp)（`v0.0.36`）改造，重点面向 **Zed ACP 客户端** 补充了原生三模式切换（`Ask` / `Bypass` / `Plan`）、Claude Code 风格的 Plan 工具流、ACP 原生多题表单卡片、Prompt Cache 保活机制以及静默启动。
+本仓库基于上游 [`svkozak/pi-acp`](https://github.com/svkozak/pi-acp)（`v0.0.36`）改造，重点面向 **Zed ACP 客户端** 补充了原生四模式切换（`Ask` / `Accept Edits` / `Bypass Permissions` / `Plan`）、Claude Code 风格的 Plan 工具流、ACP 原生多题表单卡片、Prompt Cache 保活机制以及静默启动。
 
 所有扩展逻辑均随构建产物自带且**零外部运行时依赖**，无需额外安装 `pi-plan` 等第三方扩展，也无需手动拷贝文件到 `~/.pi/agent/extensions/`。
 
@@ -10,19 +10,20 @@
 
 ## 一、相对原生的核心改动
 
-### 1. Zed 原生三模式（`Ask` / `Bypass` / `Plan`）
+### 1. Zed 原生四模式（`Ask` / `Accept Edits` / `Bypass Permissions` / `Plan`）
 
-通过 ACP `configOptions`（`category: "mode"`）在 Zed 模式下拉框中暴露三个独立模式（新会话默认 `Bypass`），同时保留旧版 `modes`（思考深度）字段的兼容性：
+通过 ACP `configOptions`（`category: "mode"`）在 Zed 模式下拉框中暴露四个独立模式（对齐 Claude Code 权限语义；新会话默认 `Bypass Permissions`，可在 Zed `default_config_options.mode` 自定义默认模式），同时保留旧版 `modes`（思考深度）字段的兼容性：
 
-| 模式         | 定位             | 行为说明                                                                                                                                                                                                                                                  |
-| ------------ | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`Ask`**    | 写前确认         | 工作区内 `read`/`grep`/`find`/`ls` 及只读 `bash`/`powershell` 自动放行；工作区内 `write`/`edit`/非只读命令串行弹出确认卡（`Allow once` / `Allow all (switch to Bypass)` / `No, reject`）；访问工作区外路径统一触发外部路径确认卡（见下方工作区边界）。    |
-| **`Bypass`** | 全量执行（默认） | 工作区内所有工具与命令直接执行；访问工作区外路径（含文件读取与引用外部路径的命令）仍触发原生 `requestPermission` 确认卡。                                                                                                                                 |
-| **`Plan`**   | 只读规划与审批   | 禁止修改工作区文件，仅允许读写当前会话专属计划文件 `~/.pi/agent/plans/<sessionId>.md`；工作区内只读检查自动放行，访问工作区外路径弹窗确认；通过 `ask_user_question` 与 `exit_plan_mode` 驱动提问与审批，审批支持切到 `Bypass`、`Ask` 或留在 `Plan` 模式。 |
+| 模式 (`id`)                                    | 定位             | 行为说明                                                                                                                                                                                                                                                                              |
+| ---------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`Ask`** (`ask`)                              | 写前确认         | 工作区内 `read`/`grep`/`find`/`ls` 及只读 `bash`/`powershell` 自动放行；工作区内 `write`/`edit` 弹窗确认（支持一键升级为 `Accept Edits` 或 `Bypass Permissions`），非只读命令弹窗确认；访问工作区外路径统一触发外部路径确认卡。                                                       |
+| **`Accept Edits`** (`acceptEdits`)             | 工作区自动读写   | 工作区内 `read`/`grep`/`find`/`ls`/`write`/`edit` 及只读 `bash`/`powershell` 全部自动放行；工作区内非只读 `bash`/`powershell` 仍弹窗确认；访问工作区外路径（含文件读写与引用外部路径的命令）触发原生 `requestPermission` 外部路径确认卡。                                             |
+| **`Bypass Permissions`** (`bypassPermissions`) | 全量放行（默认） | 跳过所有权限与外部路径弹窗，工作区内外所有文件工具与命令直接执行。                                                                                                                                                                                                                    |
+| **`Plan`** (`plan`)                            | 只读规划与审批   | 禁止修改工作区文件，仅允许读写当前会话专属计划文件 `~/.pi/agent/plans/<sessionId>.md`；工作区内只读检查自动放行，访问工作区外路径弹窗确认；通过 `ask_user_question` 与 `exit_plan_mode` 驱动提问与审批，审批支持切到 `Accept Edits`、`Bypass Permissions`、`Ask` 或留在 `Plan` 模式。 |
 
 #### 工作区路径边界与外部访问确认
 
-在 **`Bypass` / `Ask` / `Plan` 全部三种模式** 下，默认仅自动放行以下位置（均通过 `realpath` 解析防符号链接逃逸）：
+在 **`Ask` / `Accept Edits` / `Plan` 模式** 下，默认仅自动放行以下位置（均通过 `realpath` 解析防符号链接逃逸；`Bypass Permissions` 模式则无限制全量放行）：
 
 - 当前工作区 `cwd`；
 - 当前会话专属计划文件 `planFilePath`（`~/.pi/agent/plans/<sessionId>.md`）；
@@ -33,7 +34,7 @@
 
 #### 只读命令 4 层 Fail-Closed 判定（`checkPlanBashCommand()`）
 
-`Plan` 模式下非只读命令直接拦截，`Ask` 模式下非只读命令弹窗询问：
+`Plan` 模式下非只读命令直接拦截，`Ask` 与 `Accept Edits` 模式下工作区内非只读命令弹窗询问：
 
 1. **禁止 shell 控制结构**：拦截空命令及 `;`、`&`、`&&`、`||`、进程替换 `<(` / `>(`、反引号、`$()` 与换行符。
 2. **双模式引号感知重定向拦截**：同时按 POSIX（`\` 转义）与 PowerShell（`\` 为路径字面符）扫描未加引号的 `>`、`>>`（防止 `"C:\foo\" > out` 绕过，同时放行带引号检索如 `rg "=>" src`）。
@@ -42,7 +43,7 @@
 
 #### 确定性双向同步与 `agent_before_settle` 兜底
 
-- **适配器 ↔ 扩展双向同步**：`ModeBridge` 探测内置扩展命令 `mode:ask` / `plan:on` / `plan:off`（并兼容仅 `/plan:on`+`/plan:off` 或旧版 `/plan` Toggle 扩展）；支持通过 `session/set_config_option` 下行切换，以及通过 `extension_ui_request`（`method: "setStatus"`, `statusKey: "acp-mode"`）上行同步 UI。
+- **适配器 ↔ 扩展双向同步**：`ModeBridge` 探测内置扩展命令 `mode:ask` / `mode:accept-edits` / `plan:on` / `plan:off`（并兼容仅 `/plan:on`+`/plan:off` 或旧版 `/plan` Toggle 扩展，以及旧配置别名 `bypass`）；支持通过 `session/set_config_option` 下行切换，以及通过 `extension_ui_request`（`method: "setStatus"`, `statusKey: "acp-mode"`）上行同步 UI。
 - **并发与忙态防冲突**：在流式运行或 UI 弹窗打开期间切换模式会暂存为 `pendingMode` 并乐观展示在下拉框中，待 `agent_settled` 或弹窗关闭后自动补发命令。
 - **分支持久化**：模式与专属 `planFilePath` 通过 `pi.appendEntry("acp-plan-mode", ...)` 记录在会话树中，重载会话或切换分支（`session_start`/`session_tree`，并保留 `session_switch` 兼容旧版 Pi）自动恢复状态。
 - **`agent_before_settle` 兜底审批**：若模型在 `Plan` 模式下成功写入并保存了非空 `planFilePath`，或输出了中/英文结构化步骤文本却漏调 `exit_plan_mode`，会在重试与自动压缩结束后的 `agent_before_settle` 边界弹出审批卡（本轮已弹出过 `exit_plan_mode` 审批卡、用户取消/拒绝了 `ask_user_question`、或 `stopReason` 为 `aborted`/`error`/`length`/`toolUse` 时跳过）。批准后通过返回 `display: false` 的边界 `custom_message` 与 `continue: true` 确定性衔接执行。
@@ -58,7 +59,7 @@
 - **尾部只追加提醒（Append-only）**：
   - `Plan` 模式仅在 `before_agent_start` 返回 `display: false` 的定制消息追加到当前用户消息末尾：首轮发完整规划指令（含专属 `.md` 路径），后续轮改发精简提示（`sparse: true`），会话压缩（`session_compact`）后再发一次完整版。
   - 通过 `exit_plan_mode` 批准退出时由工具返回值本身宣告切换，不再额外插消息；仅在发过 Plan 提示后手动切出时，才在下一轮尾部追加一次性 `[PLAN MODE EXITED]`。
-  - `Ask ↔ Bypass` 之间切换不注入任何额外提示词。
+  - `Ask ↔ Accept Edits ↔ Bypass Permissions` 之间切换不注入任何额外提示词。
 
 ---
 
@@ -94,24 +95,26 @@
 
 ### 斜杠命令（未从 `/` 补全列表隐藏）
 
-| 命令                                                | 说明                                                   |
-| --------------------------------------------------- | ------------------------------------------------------ |
-| `/mode:ask`                                         | 幂等切换到 `Ask` 模式（无提示通知，供适配器/手动调用） |
-| `/plan:on`                                          | 幂等切换到 `Plan` 模式                                 |
-| `/plan:off`                                         | 幂等切换到 `Bypass` 模式                               |
-| `/plan [on \| off \| ask \| status]`                | 手动切换或查看当前模式与计划文件路径                   |
-| `/plan:status`                                      | 查看当前执行模式状态与 Plan 文件路径                   |
-| `/add-dir [path \| list \| remove <path> \| clear]` | 管理当前会话允许免确认访问的外部目录                   |
+| 命令                                                           | 说明                                                            |
+| -------------------------------------------------------------- | --------------------------------------------------------------- |
+| `/mode:ask`                                                    | 幂等切换到 `Ask` 模式（无提示通知，供适配器/手动调用）          |
+| `/mode:accept-edits`                                           | 幂等切换到 `Accept Edits` 模式（无提示通知，供适配器/手动调用） |
+| `/plan:on`                                                     | 幂等切换到 `Plan` 模式                                          |
+| `/plan:off`                                                    | 幂等切换到 `Bypass Permissions` 模式                            |
+| `/plan [on \| off \| ask \| accept-edits \| bypass \| status]` | 手动切换或查看当前模式与计划文件路径                            |
+| `/plan:status`                                                 | 查看当前执行模式状态与 Plan 文件路径                            |
+| `/add-dir [path \| list \| remove <path> \| clear]`            | 管理当前会话允许免确认访问的外部目录                            |
 
 ### Pi CLI Flag & 环境变量
 
-| 名称                                    | 说明                                                                                             |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--plan`                                | 直接运行 `pi --extension ...` 时默认进入 `Plan` 模式（Zed 请改用 `default_config_options.mode`） |
-| `--ask`                                 | 直接运行 `pi --extension ...` 时默认进入 `Ask` 模式（Zed 请改用 `default_config_options.mode`）  |
-| `PI_ACP_DISABLE_BUILTIN_PLAN_MODE=true` | 禁用适配器自动附加内置 `acp-plan-mode` 扩展                                                      |
-| `PI_ACP_PLANS_DIR`                      | 自定义 Plan `.md` 文件存放目录（默认 `PI_CODING_AGENT_DIR/plans` 或 `~/.pi/agent/plans`）        |
-| `PI_ACP_ALLOWED_DIRS`                   | 额外放行的外部目录列表（按系统 `path.delimiter` 分隔，支持 `~` 与相对路径）                      |
+| 名称                                    | 说明                                                                                                     |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `--plan`                                | 直接运行 `pi --extension ...` 时默认进入 `Plan` 模式（Zed 请改用 `default_config_options.mode`）         |
+| `--ask`                                 | 直接运行 `pi --extension ...` 时默认进入 `Ask` 模式（Zed 请改用 `default_config_options.mode`）          |
+| `--accept-edits`                        | 直接运行 `pi --extension ...` 时默认进入 `Accept Edits` 模式（Zed 请改用 `default_config_options.mode`） |
+| `PI_ACP_DISABLE_BUILTIN_PLAN_MODE=true` | 禁用适配器自动附加内置 `acp-plan-mode` 扩展                                                              |
+| `PI_ACP_PLANS_DIR`                      | 自定义 Plan `.md` 文件存放目录（默认 `PI_CODING_AGENT_DIR/plans` 或 `~/.pi/agent/plans`）                |
+| `PI_ACP_ALLOWED_DIRS`                   | 额外放行的外部目录列表（按系统 `path.delimiter` 分隔，支持 `~` 与相对路径）                              |
 
 ---
 
@@ -181,7 +184,7 @@ npm run test
       "args": ["C:/Users/<你的用户名>/code/my-pi-acp/dist/index.js"],
       "env": {},
       "default_config_options": {
-        "mode": "bypass",
+        "mode": "acceptEdits",
         "thought_level": "high"
       }
     }
@@ -189,4 +192,4 @@ npm run test
 }
 ```
 
-> 注：如果希望打开新会话时默认进入写前询问或只读规划，可将 `"default_config_options.mode"` 设为 `"ask"` 或 `"plan"`；若不配置则由适配器默认以 `"bypass"` 启动。
+> 注：`"default_config_options.mode"` 支持 `"ask"`、`"acceptEdits"`、`"bypassPermissions"`、`"plan"`（兼容旧值 `"bypass"`）；若不配置则由适配器默认以 `"bypassPermissions"` 启动。

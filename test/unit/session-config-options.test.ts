@@ -454,24 +454,30 @@ test('PiAcpAgent: setSessionConfigOption switches to the current model when the 
   assert.deepEqual(setModelCalls, [{ provider: 'http://localhost:8000', modelId: 'qwen3-27b' }])
 })
 
-function modeTestCommands(opts?: { includeAsk?: boolean }) {
+function modeTestCommands(opts?: { includeAsk?: boolean; includeAcceptEdits?: boolean }) {
   return [
     { name: 'plan:on', description: 'Switch to Plan mode', source: 'extension' },
-    { name: 'plan:off', description: 'Switch to Bypass mode', source: 'extension' },
+    { name: 'plan:off', description: 'Switch to Bypass Permissions mode', source: 'extension' },
     ...(opts?.includeAsk ? [{ name: 'mode:ask', description: 'Switch to Ask mode', source: 'extension' }] : []),
+    ...(opts?.includeAcceptEdits
+      ? [{ name: 'mode:accept-edits', description: 'Switch to Accept Edits mode', source: 'extension' }]
+      : []),
     { name: 'plan', description: 'Toggle Plan/Bypass mode', source: 'extension' },
     { name: 'plan:status', description: 'Show mode status', source: 'extension' }
   ]
 }
 
-function setupModeAgent(t: test.TestContext, opts?: { initialStatus?: string; includeAsk?: boolean }) {
+function setupModeAgent(
+  t: test.TestContext,
+  opts?: { initialStatus?: string; includeAsk?: boolean; includeAcceptEdits?: boolean }
+) {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
   const state = {
     thinkingLevel: 'medium',
     model: { provider: 'test', id: 'alpha' }
   }
-  proc.commands = modeTestCommands({ includeAsk: opts?.includeAsk })
+  proc.commands = modeTestCommands({ includeAsk: opts?.includeAsk, includeAcceptEdits: opts?.includeAcceptEdits })
   proc.getState = async () => state
   proc.getAvailableModels = async () => ({
     models: [{ provider: 'test', id: 'alpha', name: 'Alpha' }]
@@ -497,13 +503,21 @@ function setupModeAgent(t: test.TestContext, opts?: { initialStatus?: string; in
         statusKey: 'acp-mode',
         statusText: 'ask'
       })
+    } else if (cmd === '/mode:accept-edits') {
+      proc.emit({
+        type: 'extension_ui_request',
+        id: 'st-accept-edits',
+        method: 'setStatus',
+        statusKey: 'acp-mode',
+        statusText: 'acceptEdits'
+      })
     } else if (cmd === '/plan:off') {
       proc.emit({
         type: 'extension_ui_request',
         id: 'st-off',
         method: 'setStatus',
         statusKey: 'acp-mode',
-        statusText: 'bypass'
+        statusText: 'bypassPermissions'
       })
     }
   }
@@ -602,8 +616,17 @@ test('PiAcpAgent: setSessionConfigOption switches mode idempotently and rejects 
   assert.equal((repeatPlan.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'plan')
   assert.deepEqual(proc.extensionCommands, ['/plan:on'])
 
-  const toBypass = await agent.setSessionConfigOption({ sessionId, configId: 'mode', value: 'bypass' } as any)
-  assert.equal((toBypass.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'bypass')
+  const toBypass = await agent.setSessionConfigOption({
+    sessionId,
+    configId: 'mode',
+    value: 'bypassPermissions'
+  } as any)
+  assert.equal((toBypass.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'bypassPermissions')
+  assert.deepEqual(proc.extensionCommands, ['/plan:on', '/plan:off'])
+
+  // Legacy "bypass" alias is accepted and normalized to bypassPermissions.
+  const repeatLegacyAlias = await agent.setSessionConfigOption({ sessionId, configId: 'mode', value: 'bypass' } as any)
+  assert.equal((repeatLegacyAlias.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'bypassPermissions')
   assert.deepEqual(proc.extensionCommands, ['/plan:on', '/plan:off'])
 })
 
@@ -692,37 +715,46 @@ test('PiAcpAgent: external setStatus pushes full config_option_update and loadSe
     id: 'ext-sync',
     method: 'setStatus',
     statusKey: 'acp-mode',
-    statusText: 'bypass'
+    statusText: 'bypassPermissions'
   })
 
   await new Promise(resolve => setImmediate(resolve))
   const configUpdates = conn.updates.filter(u => u.update.sessionUpdate === 'config_option_update')
   assert.equal(configUpdates.length, 1)
   const updatedMode = (configUpdates[0].update as any).configOptions.find((o: any) => o.id === 'mode')
-  assert.equal(updatedMode.currentValue, 'bypass')
+  assert.equal(updatedMode.currentValue, 'bypassPermissions')
 })
 
-test('PiAcpAgent: exposes ask/bypass/plan when mode:ask is present and syncs ask changes', async t => {
+test('PiAcpAgent: exposes ask/acceptEdits/bypassPermissions/plan when commands are present and syncs changes', async t => {
   t.mock.method(globalThis, 'setTimeout', () => 0 as unknown as ReturnType<typeof setTimeout>)
-  const { agent, conn, proc } = setupModeAgent(t, { includeAsk: true })
+  const { agent, conn, proc } = setupModeAgent(t, { includeAsk: true, includeAcceptEdits: true })
 
   const created = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
   ;((agent as any).sessions.get(created.sessionId) as PiAcpSession).announce()
   const modeOpt = created.configOptions?.find(o => o.id === 'mode') as any
-  assert.equal(modeOpt.currentValue, 'bypass')
+  assert.equal(modeOpt.currentValue, 'bypassPermissions')
   assert.deepEqual(
     modeOpt.options.map((o: any) => o.value),
-    ['ask', 'bypass', 'plan']
+    ['ask', 'acceptEdits', 'bypassPermissions', 'plan']
   )
 
   conn.updates.length = 0
-  const switched = await agent.setSessionConfigOption({
+  const switchedAsk = await agent.setSessionConfigOption({
     sessionId: created.sessionId,
     configId: 'mode',
     value: 'ask'
   } as any)
-  assert.equal((switched.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'ask')
+  assert.equal((switchedAsk.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'ask')
   assert.deepEqual(proc.extensionCommands, ['/mode:ask'])
+
+  conn.updates.length = 0
+  const switchedAcceptEdits = await agent.setSessionConfigOption({
+    sessionId: created.sessionId,
+    configId: 'mode',
+    value: 'acceptEdits'
+  } as any)
+  assert.equal((switchedAcceptEdits.configOptions.find(o => o.id === 'mode') as any)?.currentValue, 'acceptEdits')
+  assert.deepEqual(proc.extensionCommands, ['/mode:ask', '/mode:accept-edits'])
 
   conn.updates.length = 0
   proc.emit({
@@ -730,14 +762,14 @@ test('PiAcpAgent: exposes ask/bypass/plan when mode:ask is present and syncs ask
     id: 'ext-bypass',
     method: 'setStatus',
     statusKey: 'acp-mode',
-    statusText: 'bypass'
+    statusText: 'bypassPermissions'
   })
   await new Promise(resolve => setImmediate(resolve))
   const toBypassUpdates = conn.updates.filter(u => u.update.sessionUpdate === 'config_option_update')
   assert.equal(toBypassUpdates.length, 1)
   assert.equal(
     (toBypassUpdates[0].update as any).configOptions.find((o: any) => o.id === 'mode').currentValue,
-    'bypass'
+    'bypassPermissions'
   )
 
   conn.updates.length = 0
