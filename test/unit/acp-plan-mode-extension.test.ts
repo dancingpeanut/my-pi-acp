@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import acpPlanModeExtension, {
   ACP_MODE_STATUS_KEY,
+  ACP_PLAN_POLICY_QUERY_EVENT,
   ALLOW_ACCEPT_EDITS_OPTION,
   ALLOW_EXTERNAL_DIR_OPTION,
   ALLOW_ONCE_OPTION,
@@ -18,11 +19,13 @@ import acpPlanModeExtension, {
   EXECUTE_PLAN_BYPASS_OPTION,
   EXECUTE_PLAN_OPTION,
   EXIT_PLAN_MODE_TOOL_NAME,
+  PI_ACP_SUBAGENT_ENV,
   PLAN_CONTEXT_CUSTOM_TYPE,
   PLAN_ENTRY_TYPE,
   PLAN_EXIT_CONTEXT_CUSTOM_TYPE,
   REJECT_ACTION_OPTION,
   STAY_IN_PLAN_OPTION,
+  type AcpPlanPolicySnapshot,
   type PiExtensionAPI,
   type PiExtensionContext,
   type PiToolDefinition,
@@ -109,6 +112,8 @@ function createHarness(opts?: {
     }
   }
 
+  const eventBusHandlers = new Map<string, Array<(data: unknown) => void>>()
+
   const pi: PiExtensionAPI & {
     getActiveTools: () => string[]
     getAllTools: () => Array<{ name: string }>
@@ -140,6 +145,16 @@ function createHarness(opts?: {
     },
     appendEntry(customType, data) {
       appended.push({ customType, data })
+    },
+    events: {
+      on(event, handler) {
+        const list = eventBusHandlers.get(event) ?? []
+        list.push(handler)
+        eventBusHandlers.set(event, list)
+      },
+      emit(event, data) {
+        for (const h of eventBusHandlers.get(event) ?? []) h(data)
+      }
     }
   }
 
@@ -189,6 +204,7 @@ function createHarness(opts?: {
     hasEventHandler: (event: string) => handlers.has(event),
     commands,
     tools,
+    events: pi.events!,
     emit,
     emitBeforeSettle,
     runCommand,
@@ -1319,6 +1335,57 @@ test('acp-plan-mode: external path gate interacts cleanly with Plan, Ask, Accept
     } finally {
       if (prevAllowed === undefined) delete process.env.PI_ACP_ALLOWED_DIRS
       else process.env.PI_ACP_ALLOWED_DIRS = prevAllowed
+    }
+  })
+})
+
+test('acp-plan-mode: exposes live policy via pi.events and isolates PI_ACP_SUBAGENT=1 children', async () => {
+  await withTempPlansDir(async (plansDir, cwd) => {
+    const extDir = mkdtempSync(join(tmpdir(), 'acp-policy-ext-'))
+    try {
+      const parentH = createHarness({ cwd, sessionId: 'policy-parent', planFlag: true })
+      await parentH.emit('session_start', {})
+      await parentH.runCommand('add-dir', extDir)
+
+      let snapshot: AcpPlanPolicySnapshot | null = null
+      parentH.events.emit?.(ACP_PLAN_POLICY_QUERY_EVENT, {
+        cwd,
+        reply: (s: AcpPlanPolicySnapshot) => {
+          snapshot = s
+        }
+      })
+      assert.ok(snapshot)
+      assert.equal((snapshot as AcpPlanPolicySnapshot).mode, 'plan')
+      assert.equal((snapshot as AcpPlanPolicySnapshot).allowedDirs.length, 1)
+      assert.match((snapshot as AcpPlanPolicySnapshot).extensionPath ?? '', /acp-plan-mode\.(ts|js)$/)
+
+      const prevSubagent = process.env[PI_ACP_SUBAGENT_ENV]
+      process.env[PI_ACP_SUBAGENT_ENV] = '1'
+      try {
+        const subH = createHarness({ cwd, sessionId: 'policy-child', planFlag: true, hasUI: false })
+        await subH.emit('session_start', {})
+
+        const parentPlanFile = join(plansDir, 'policy-child.md')
+        const writePlan = await subH.emit('tool_call', { toolName: 'write', input: { path: parentPlanFile } })
+        assert.equal(writePlan?.block, true)
+        assert.match(writePlan?.reason ?? '', /subagents are read-only/i)
+
+        const reminder = await subH.emit('before_agent_start', { messageType: 'user' })
+        assert.equal(reminder, undefined)
+
+        const settle = await subH.emitBeforeSettle([
+          { role: 'assistant', content: [{ type: 'text', text: '1. Step' }] }
+        ])
+        assert.equal(settle, undefined)
+
+        assert.equal(subH.tools.has(ASK_USER_QUESTION_TOOL_NAME), false)
+        assert.equal(subH.tools.has(EXIT_PLAN_MODE_TOOL_NAME), false)
+      } finally {
+        if (prevSubagent === undefined) delete process.env[PI_ACP_SUBAGENT_ENV]
+        else process.env[PI_ACP_SUBAGENT_ENV] = prevSubagent
+      }
+    } finally {
+      rmSync(extDir, { recursive: true, force: true })
     }
   })
 })

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   buildBypassTransitionReminder,
   buildPlanFilePath,
@@ -34,6 +35,14 @@ export const REJECT_ACTION_OPTION = 'No, reject'
 export const CANCEL_QUESTION_OPTION = 'Cancel — reply in chat instead'
 export const ASK_FORM_INPUT_TITLE = '__pi_acp_ask_user_question_v1__'
 export const ASK_FORM_FALLBACK_TOKEN = '__pi_acp_ask_fallback__'
+export const ACP_PLAN_POLICY_QUERY_EVENT = 'acp-plan-mode:query-policy'
+export const PI_ACP_SUBAGENT_ENV = 'PI_ACP_SUBAGENT'
+
+export interface AcpPlanPolicySnapshot {
+  mode: PlanExecutionMode
+  allowedDirs: string[]
+  extensionPath?: string
+}
 
 interface PiDialogOptions {
   signal?: AbortSignal
@@ -183,6 +192,10 @@ export interface PiExtensionAPI {
   ): void
   registerTool(tool: PiToolDefinition): void
   appendEntry(customType: string, data?: unknown): void
+  events?: {
+    on(event: string, handler: (data: unknown) => void): void
+    emit?(event: string, data: unknown): void
+  }
 }
 
 interface PersistedPlanState {
@@ -379,15 +392,44 @@ function foldFormAnswers(
 }
 
 export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
+  const isSubagentProcess = process.env[PI_ACP_SUBAGENT_ENV] === '1'
   let mode: PlanExecutionMode = 'bypassPermissions'
   let planFilePath: string | undefined
   let allowedDirs: string[] = []
+  let lastKnownCwd: string | undefined
   let planReminderSentInMode = false
   let hasUnclosedPlanReminder = false
   let pendingExitPlanReminder = false
   let suppressAgentEndApprovalInRun = false
   let planFileWrittenInRun = false
   let askApprovalQueue: Promise<void> = Promise.resolve()
+
+  function resolveSelfExtensionPath(): string | undefined {
+    try {
+      const candidate = fileURLToPath(import.meta.url)
+      return existsSync(candidate) ? candidate : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  pi.events?.on(ACP_PLAN_POLICY_QUERY_EVENT, data => {
+    if (!data || typeof data !== 'object') return
+    const record = data as { cwd?: unknown; reply?: unknown }
+    if (typeof record.reply !== 'function') return
+    const queryCwd = typeof record.cwd === 'string' && record.cwd.trim() ? record.cwd : (lastKnownCwd ?? process.cwd())
+    const effective = getEffectiveAllowedDirs(queryCwd)
+    const deduped: string[] = []
+    for (const dir of effective) {
+      if (!deduped.some(existing => isSameResolvedPath(existing, dir))) deduped.push(dir)
+    }
+    const selfExtensionPath = resolveSelfExtensionPath()
+    ;(record.reply as (snapshot: AcpPlanPolicySnapshot) => void)({
+      mode,
+      allowedDirs: deduped,
+      ...(selfExtensionPath ? { extensionPath: selfExtensionPath } : {})
+    })
+  })
 
   function ensurePlanFilePath(ctx: PiExtensionContext): string {
     if (!planFilePath) {
@@ -595,6 +637,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   }
 
   function restoreFromBranch(ctx: PiExtensionContext): void {
+    lastKnownCwd = ctx.cwd ?? lastKnownCwd
     mode =
       pi.getFlag('plan') === true
         ? 'plan'
@@ -794,191 +837,199 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
     }
   })
 
-  pi.registerTool({
-    name: ASK_USER_QUESTION_TOOL_NAME,
-    label: 'ask_user_question',
-    description:
-      'Ask the user structured clarifying questions (single-select, multi-select checkboxes, and optional custom text input) via an interactive form during Plan mode before finalizing a plan.',
-    promptSnippet: 'Ask structured clarifying questions during Plan mode',
-    parameters: ASK_USER_QUESTION_PARAMETERS,
-    exposure: 'model-only',
-    executionMode: 'sequential',
-    async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<PiToolResult> {
-      if (!ctx.hasUI) {
-        suppressAgentEndApprovalInRun = true
-        return textResult('Interactive UI is not available in this session; cannot present ask_user_question dialog.', {
-          isError: true,
-          details: {}
-        })
-      }
-
-      const questions = parseQuestions(params.questions)
-      if (questions.length === 0) {
-        suppressAgentEndApprovalInRun = true
-        return textResult('ask_user_question requires at least one question with options.', {
-          isError: true,
-          details: {}
-        })
-      }
-
-      const dialogOpts = signal ? { signal } : undefined
-
-      if (ctx.mode === 'rpc' && typeof ctx.ui.input === 'function') {
-        const raw = await ctx.ui.input(ASK_FORM_INPUT_TITLE, JSON.stringify({ questions }), dialogOpts)
-        if (signal?.aborted || raw === undefined) {
+  if (!isSubagentProcess) {
+    pi.registerTool({
+      name: ASK_USER_QUESTION_TOOL_NAME,
+      label: 'ask_user_question',
+      description:
+        'Ask the user structured clarifying questions (single-select, multi-select checkboxes, and optional custom text input) via an interactive form during Plan mode before finalizing a plan.',
+      promptSnippet: 'Ask structured clarifying questions during Plan mode',
+      parameters: ASK_USER_QUESTION_PARAMETERS,
+      exposure: 'model-only',
+      executionMode: 'sequential',
+      async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<PiToolResult> {
+        if (!ctx.hasUI) {
           suppressAgentEndApprovalInRun = true
           return textResult(
-            'User cancelled the clarifying questions form. Stop and wait for the user to reply in chat before proceeding.',
-            { isError: true, details: { cancelled: true } }
+            'Interactive UI is not available in this session; cannot present ask_user_question dialog.',
+            {
+              isError: true,
+              details: {}
+            }
           )
         }
-        if (raw !== ASK_FORM_FALLBACK_TOKEN) {
-          let parsed: { action?: unknown; content?: unknown } | null = null
-          try {
-            const decoded: unknown = JSON.parse(raw)
-            if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
-              parsed = decoded as { action?: unknown; content?: unknown }
-            }
-          } catch {
-            parsed = null
-          }
-          if (parsed?.action === 'decline') {
-            suppressAgentEndApprovalInRun = true
-            return textResult(
-              'User declined the clarifying questions form. Stop and wait for the user to reply in chat before proceeding.',
-              { isError: true, details: { declined: true } }
-            )
-          }
-          if (parsed?.action === 'accept') {
-            const content =
-              parsed.content && typeof parsed.content === 'object' && !Array.isArray(parsed.content)
-                ? (parsed.content as Record<string, unknown>)
-                : {}
-            const answers = foldFormAnswers(questions, content)
-            return textResult(
-              answers.length > 0
-                ? `User answers:\n${formatCollectedAnswers(answers)}`
-                : 'User submitted the form without selecting or typing any answers.',
-              { details: { answers } }
-            )
-          }
-        }
-      }
 
-      const answers: Array<{ label: string; answer: string }> = []
-      for (let i = 0; i < questions.length; i++) {
-        if (signal?.aborted) {
+        const questions = parseQuestions(params.questions)
+        if (questions.length === 0) {
           suppressAgentEndApprovalInRun = true
-          const partial = answers.length > 0 ? `\nAnswered so far:\n${formatCollectedAnswers(answers)}` : ''
-          return textResult(`Question prompt was aborted.${partial}\nStop and wait for the user to reply in chat.`, {
+          return textResult('ask_user_question requires at least one question with options.', {
             isError: true,
-            details: { cancelled: true, answers }
+            details: {}
           })
         }
 
-        const q = questions[i]
-        const prefix = questions.length > 1 ? `(${i + 1}/${questions.length}) ` : ''
-        const headerTag = q.header ? `[${q.header}] ` : ''
-        const title = `${prefix}${headerTag}${q.question}`
-        const displayedChoices = q.options.map(opt =>
-          opt.description ? `${opt.label} — ${opt.description}` : opt.label
-        )
+        const dialogOpts = signal ? { signal } : undefined
 
-        const choice = await ctx.ui.select(title, [...displayedChoices, CANCEL_QUESTION_OPTION], dialogOpts)
-        if (signal?.aborted || choice === undefined || choice === CANCEL_QUESTION_OPTION) {
-          suppressAgentEndApprovalInRun = true
-          const partial = answers.length > 0 ? `\nAnswered so far:\n${formatCollectedAnswers(answers)}` : ''
+        if (ctx.mode === 'rpc' && typeof ctx.ui.input === 'function') {
+          const raw = await ctx.ui.input(ASK_FORM_INPUT_TITLE, JSON.stringify({ questions }), dialogOpts)
+          if (signal?.aborted || raw === undefined) {
+            suppressAgentEndApprovalInRun = true
+            return textResult(
+              'User cancelled the clarifying questions form. Stop and wait for the user to reply in chat before proceeding.',
+              { isError: true, details: { cancelled: true } }
+            )
+          }
+          if (raw !== ASK_FORM_FALLBACK_TOKEN) {
+            let parsed: { action?: unknown; content?: unknown } | null = null
+            try {
+              const decoded: unknown = JSON.parse(raw)
+              if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+                parsed = decoded as { action?: unknown; content?: unknown }
+              }
+            } catch {
+              parsed = null
+            }
+            if (parsed?.action === 'decline') {
+              suppressAgentEndApprovalInRun = true
+              return textResult(
+                'User declined the clarifying questions form. Stop and wait for the user to reply in chat before proceeding.',
+                { isError: true, details: { declined: true } }
+              )
+            }
+            if (parsed?.action === 'accept') {
+              const content =
+                parsed.content && typeof parsed.content === 'object' && !Array.isArray(parsed.content)
+                  ? (parsed.content as Record<string, unknown>)
+                  : {}
+              const answers = foldFormAnswers(questions, content)
+              return textResult(
+                answers.length > 0
+                  ? `User answers:\n${formatCollectedAnswers(answers)}`
+                  : 'User submitted the form without selecting or typing any answers.',
+                { details: { answers } }
+              )
+            }
+          }
+        }
+
+        const answers: Array<{ label: string; answer: string }> = []
+        for (let i = 0; i < questions.length; i++) {
+          if (signal?.aborted) {
+            suppressAgentEndApprovalInRun = true
+            const partial = answers.length > 0 ? `\nAnswered so far:\n${formatCollectedAnswers(answers)}` : ''
+            return textResult(`Question prompt was aborted.${partial}\nStop and wait for the user to reply in chat.`, {
+              isError: true,
+              details: { cancelled: true, answers }
+            })
+          }
+
+          const q = questions[i]
+          const prefix = questions.length > 1 ? `(${i + 1}/${questions.length}) ` : ''
+          const headerTag = q.header ? `[${q.header}] ` : ''
+          const title = `${prefix}${headerTag}${q.question}`
+          const displayedChoices = q.options.map(opt =>
+            opt.description ? `${opt.label} — ${opt.description}` : opt.label
+          )
+
+          const choice = await ctx.ui.select(title, [...displayedChoices, CANCEL_QUESTION_OPTION], dialogOpts)
+          if (signal?.aborted || choice === undefined || choice === CANCEL_QUESTION_OPTION) {
+            suppressAgentEndApprovalInRun = true
+            const partial = answers.length > 0 ? `\nAnswered so far:\n${formatCollectedAnswers(answers)}` : ''
+            return textResult(
+              `User cancelled question prompt ("${q.header ?? q.question}").${partial}\nStop and wait for the user's clarification in chat before proceeding.`,
+              { isError: true, details: { cancelled: true, answers } }
+            )
+          }
+
+          const selectedIndex = displayedChoices.indexOf(choice)
+          const selectedLabel = selectedIndex >= 0 ? q.options[selectedIndex].label : choice
+          answers.push({ label: q.header || q.question, answer: selectedLabel })
+        }
+
+        return textResult(`User answers:\n${formatCollectedAnswers(answers)}`, { details: { answers } })
+      }
+    })
+
+    pi.registerTool({
+      name: EXIT_PLAN_MODE_TOOL_NAME,
+      label: 'exit_plan_mode',
+      description:
+        'Present the saved plan markdown file for user approval and switch from Plan mode to Accept Edits, Bypass Permissions, or Ask mode when approved.',
+      promptSnippet: 'Submit the saved plan file for user approval to exit Plan mode',
+      parameters: EXIT_PLAN_MODE_PARAMETERS,
+      exposure: 'model-only',
+      executionMode: 'sequential',
+      async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<PiToolResult> {
+        if (mode !== 'plan') {
+          const currentLabel = mode === 'ask' ? 'Ask' : mode === 'acceptEdits' ? 'Accept Edits' : 'Bypass Permissions'
+          return textResult(`Already in ${currentLabel} mode (Plan mode is not active). Continue executing.`, {
+            details: { alreadyExited: true, mode }
+          })
+        }
+
+        const currentPlanFile = ensurePlanFilePath(ctx)
+        const suppliedPlan = typeof params.plan === 'string' ? params.plan.trim() : ''
+        if (suppliedPlan.length > 0) {
+          mkdirSync(dirname(currentPlanFile), { recursive: true })
+          writeFileSync(currentPlanFile, `${suppliedPlan}\n`, 'utf8')
+        } else if (!hasNonEmptyFile(currentPlanFile)) {
           return textResult(
-            `User cancelled question prompt ("${q.header ?? q.question}").${partial}\nStop and wait for the user's clarification in chat before proceeding.`,
-            { isError: true, details: { cancelled: true, answers } }
+            `Plan file \`${currentPlanFile}\` does not exist or is empty. Write your plan to \`${currentPlanFile}\` using \`write\` first, then call \`${EXIT_PLAN_MODE_TOOL_NAME}\` again.`,
+            { isError: true, details: { missingPlanFile: currentPlanFile } }
           )
         }
 
-        const selectedIndex = displayedChoices.indexOf(choice)
-        const selectedLabel = selectedIndex >= 0 ? q.options[selectedIndex].label : choice
-        answers.push({ label: q.header || q.question, answer: selectedLabel })
-      }
+        suppressAgentEndApprovalInRun = true
+        if (!ctx.hasUI) {
+          return textResult(
+            'Interactive UI is not available to confirm exiting Plan mode. User approval is required.',
+            {
+              isError: true,
+              details: { planFilePath: currentPlanFile }
+            }
+          )
+        }
 
-      return textResult(`User answers:\n${formatCollectedAnswers(answers)}`, { details: { answers } })
-    }
-  })
+        const summary = typeof params.summary === 'string' ? truncateSingleLine(params.summary) : ''
+        const summaryLine = summary ? `\nSummary: ${summary}` : ''
+        const title = `Plan ready at ${currentPlanFile}${summaryLine} — approve and choose execution mode:`
+        const choice = await ctx.ui.select(
+          title,
+          [EXECUTE_PLAN_ACCEPT_EDITS_OPTION, EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
+          signal ? { signal } : undefined
+        )
 
-  pi.registerTool({
-    name: EXIT_PLAN_MODE_TOOL_NAME,
-    label: 'exit_plan_mode',
-    description:
-      'Present the saved plan markdown file for user approval and switch from Plan mode to Accept Edits, Bypass Permissions, or Ask mode when approved.',
-    promptSnippet: 'Submit the saved plan file for user approval to exit Plan mode',
-    parameters: EXIT_PLAN_MODE_PARAMETERS,
-    exposure: 'model-only',
-    executionMode: 'sequential',
-    async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<PiToolResult> {
-      if (mode !== 'plan') {
-        const currentLabel = mode === 'ask' ? 'Ask' : mode === 'acceptEdits' ? 'Accept Edits' : 'Bypass Permissions'
-        return textResult(`Already in ${currentLabel} mode (Plan mode is not active). Continue executing.`, {
-          details: { alreadyExited: true, mode }
-        })
-      }
+        if (!signal?.aborted && choice === EXECUTE_PLAN_ACCEPT_EDITS_OPTION) {
+          setMode('acceptEdits', ctx, { notify: false, exitedViaTool: true })
+          return textResult(
+            `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Accept Edits mode is now active (workspace reads and edits are auto-allowed; mutating shell commands and external paths require confirmation). Proceed to execute the plan step by step.`,
+            { details: { approved: true, mode: 'acceptEdits', planFilePath: currentPlanFile } }
+          )
+        }
 
-      const currentPlanFile = ensurePlanFilePath(ctx)
-      const suppliedPlan = typeof params.plan === 'string' ? params.plan.trim() : ''
-      if (suppliedPlan.length > 0) {
-        mkdirSync(dirname(currentPlanFile), { recursive: true })
-        writeFileSync(currentPlanFile, `${suppliedPlan}\n`, 'utf8')
-      } else if (!hasNonEmptyFile(currentPlanFile)) {
+        if (!signal?.aborted && choice === EXECUTE_PLAN_BYPASS_OPTION) {
+          setMode('bypassPermissions', ctx, { notify: false, exitedViaTool: true })
+          return textResult(
+            `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Bypass Permissions mode is now active (all tools, commands, and paths enabled without prompts). Proceed to execute the plan step by step.`,
+            { details: { approved: true, mode: 'bypassPermissions', planFilePath: currentPlanFile } }
+          )
+        }
+
+        if (!signal?.aborted && choice === EXECUTE_PLAN_ASK_OPTION) {
+          setMode('ask', ctx, { notify: false, exitedViaTool: true })
+          return textResult(
+            `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Ask mode is now active (file writes, mutating shell commands, and external paths will prompt for user confirmation). Execute the plan at \`${currentPlanFile}\` step by step.`,
+            { details: { approved: true, mode: 'ask', planFilePath: currentPlanFile } }
+          )
+        }
+
         return textResult(
-          `Plan file \`${currentPlanFile}\` does not exist or is empty. Write your plan to \`${currentPlanFile}\` using \`write\` first, then call \`${EXIT_PLAN_MODE_TOOL_NAME}\` again.`,
-          { isError: true, details: { missingPlanFile: currentPlanFile } }
+          `User declined to exit Plan mode (or dismissed the approval prompt). Remain in Plan mode, do NOT modify workspace files, and wait for user feedback on \`${currentPlanFile}\` in chat.`,
+          { isError: true, details: { approved: false, planFilePath: currentPlanFile } }
         )
       }
-
-      suppressAgentEndApprovalInRun = true
-      if (!ctx.hasUI) {
-        return textResult('Interactive UI is not available to confirm exiting Plan mode. User approval is required.', {
-          isError: true,
-          details: { planFilePath: currentPlanFile }
-        })
-      }
-
-      const summary = typeof params.summary === 'string' ? truncateSingleLine(params.summary) : ''
-      const summaryLine = summary ? `\nSummary: ${summary}` : ''
-      const title = `Plan ready at ${currentPlanFile}${summaryLine} — approve and choose execution mode:`
-      const choice = await ctx.ui.select(
-        title,
-        [EXECUTE_PLAN_ACCEPT_EDITS_OPTION, EXECUTE_PLAN_BYPASS_OPTION, EXECUTE_PLAN_ASK_OPTION, STAY_IN_PLAN_OPTION],
-        signal ? { signal } : undefined
-      )
-
-      if (!signal?.aborted && choice === EXECUTE_PLAN_ACCEPT_EDITS_OPTION) {
-        setMode('acceptEdits', ctx, { notify: false, exitedViaTool: true })
-        return textResult(
-          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Accept Edits mode is now active (workspace reads and edits are auto-allowed; mutating shell commands and external paths require confirmation). Proceed to execute the plan step by step.`,
-          { details: { approved: true, mode: 'acceptEdits', planFilePath: currentPlanFile } }
-        )
-      }
-
-      if (!signal?.aborted && choice === EXECUTE_PLAN_BYPASS_OPTION) {
-        setMode('bypassPermissions', ctx, { notify: false, exitedViaTool: true })
-        return textResult(
-          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Bypass Permissions mode is now active (all tools, commands, and paths enabled without prompts). Proceed to execute the plan step by step.`,
-          { details: { approved: true, mode: 'bypassPermissions', planFilePath: currentPlanFile } }
-        )
-      }
-
-      if (!signal?.aborted && choice === EXECUTE_PLAN_ASK_OPTION) {
-        setMode('ask', ctx, { notify: false, exitedViaTool: true })
-        return textResult(
-          `User approved the plan at \`${currentPlanFile}\`. Plan mode is exited and Ask mode is now active (file writes, mutating shell commands, and external paths will prompt for user confirmation). Execute the plan at \`${currentPlanFile}\` step by step.`,
-          { details: { approved: true, mode: 'ask', planFilePath: currentPlanFile } }
-        )
-      }
-
-      return textResult(
-        `User declined to exit Plan mode (or dismissed the approval prompt). Remain in Plan mode, do NOT modify workspace files, and wait for user feedback on \`${currentPlanFile}\` in chat.`,
-        { isError: true, details: { approved: false, planFilePath: currentPlanFile } }
-      )
-    }
-  })
+    })
+  }
 
   pi.on('session_start', (_event, ctx) => restoreFromBranch(ctx))
   pi.on('session_switch', (_event, ctx) => restoreFromBranch(ctx))
@@ -1040,6 +1091,13 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
       const targetPath = getToolPathInput(event.input)
 
       if (mode === 'plan') {
+        if (isSubagentProcess) {
+          return {
+            block: true,
+            reason:
+              'Plan mode active (subagent): subagents are read-only and cannot modify workspace files or the parent plan file.'
+          }
+        }
         const currentPlanFile = ensurePlanFilePath(ctx)
         if (targetPath && isPlanFilePath(targetPath, currentPlanFile, cwd)) {
           planFileWrittenInRun = true
@@ -1201,6 +1259,8 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.on('before_agent_start', async (event, ctx) => {
+    lastKnownCwd = ctx.cwd ?? lastKnownCwd
+    if (isSubagentProcess) return
     if (event.messageType !== undefined && event.messageType !== 'user') return
     suppressAgentEndApprovalInRun = false
     planFileWrittenInRun = false
@@ -1235,6 +1295,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.on('agent_before_settle', async (event, ctx) => {
+    if (isSubagentProcess) return
     if (mode !== 'plan' || !ctx.hasUI || event.outcome !== 'completed') return
     if (suppressAgentEndApprovalInRun) return
 

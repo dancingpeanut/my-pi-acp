@@ -32,6 +32,11 @@
   "files": [
     "dist"
   ],
+  "pi": {
+    "extensions": [
+      "./dist/pi-extensions/subagent.js"
+    ]
+  },
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsup",

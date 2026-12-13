@@ -31,7 +31,7 @@ import {
   bashTerminalOutputMeta,
   isBashTool
 } from './translate/bash.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { toolResultToText, toToolTitle } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
 import { ModeBridge, type SessionExecutionMode } from './mode-bridge.js'
 import { ASK_FORM_FALLBACK_TOKEN, ASK_FORM_INPUT_TITLE, buildAskUserQuestionElicitationRequest } from './ask-form.js'
@@ -1213,7 +1213,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call',
                 toolCallId,
-                title: toolName,
+                title: toToolTitle(toolName, rawInput),
                 kind: toToolKind(toolName),
                 status,
                 locations,
@@ -1225,6 +1225,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call_update',
                 toolCallId,
+                ...(toolName === 'subagent' && rawInput ? { title: toToolTitle(toolName, rawInput) } : {}),
                 status,
                 locations,
                 rawInput
@@ -1298,7 +1299,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
-            title: toolName,
+            title: toToolTitle(toolName, args),
             kind: toToolKind(toolName),
             status: 'in_progress',
             locations,
@@ -1309,6 +1310,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call_update',
             toolCallId,
+            ...(toolName === 'subagent' ? { title: toToolTitle(toolName, args) } : {}),
             status: 'in_progress',
             locations,
             rawInput: args

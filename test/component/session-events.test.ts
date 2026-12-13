@@ -1757,3 +1757,85 @@ test('PiAcpSession: flushes pre-announce mode sync on announce without duplicati
   assert.equal(s2.modeBridge.activeMode, 'plan')
   assert.equal(modeChanges2, 1)
 })
+
+test('PiAcpSession: renders subagent tool title, streaming progress, and summary footer', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  const session = new PiAcpSession({
+    sessionId: 's-subagent',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn)
+  })
+
+  const p = session.prompt('delegate to scout')
+
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: {
+      type: 'toolcall_start',
+      id: 'tc-sub-1',
+      toolName: 'subagent'
+    }
+  })
+
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 'tc-sub-1',
+    toolName: 'subagent',
+    args: { agent: 'scout', task: 'scan src' }
+  })
+
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 'tc-sub-1',
+    partialResult: {
+      content: [{ type: 'text', text: '[scout] running: read src/index.ts' }],
+      details: {
+        mode: 'single',
+        isError: false,
+        results: [{ agent: 'scout', status: 'running', usage: { turns: 0 } }]
+      }
+    }
+  })
+
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 'tc-sub-1',
+    isError: false,
+    result: {
+      content: [{ type: 'text', text: 'Found entry point at src/index.ts.' }],
+      details: {
+        mode: 'single',
+        isError: false,
+        results: [
+          {
+            agent: 'scout',
+            status: 'completed',
+            model: 'claude-haiku',
+            usage: { input: 800, output: 200, cacheRead: 0, cacheWrite: 0, cost: 0.0005, turns: 1 }
+          }
+        ]
+      }
+    }
+  })
+
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await p, 'end_turn')
+
+  const toolCalls = conn.updates.filter(u => u.update.sessionUpdate === 'tool_call')
+  const toolUpdates = conn.updates.filter(u => u.update.sessionUpdate === 'tool_call_update')
+
+  assert.equal((toolCalls[0].update as any).title, 'subagent')
+  assert.equal((toolUpdates[0].update as any).title, 'subagent: scout')
+  assert.equal((toolUpdates[0].update as any).status, 'in_progress')
+  assert.match((toolUpdates[1].update as any).content[0].content.text, /read src\/index\.ts/)
+  assert.equal((toolUpdates[2].update as any).status, 'completed')
+  assert.match((toolUpdates[2].update as any).content[0].content.text, /Found entry point at src\/index\.ts\./)
+  assert.match(
+    (toolUpdates[2].update as any).content[0].content.text,
+    /\*scout · 1 turn · 1\.0k tokens · \$0\.0005 · claude-haiku\*/
+  )
+})

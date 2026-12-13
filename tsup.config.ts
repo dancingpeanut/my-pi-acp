@@ -21,7 +21,8 @@ export default defineConfig(() => {
     },
     {
       entry: {
-        'pi-extensions/acp-plan-mode': 'src/pi-extensions/acp-plan-mode.ts'
+        'pi-extensions/acp-plan-mode': 'src/pi-extensions/acp-plan-mode.ts',
+        'pi-extensions/subagent': 'src/pi-extensions/subagent.ts'
       },
       format: ['esm'],
       platform: 'node',

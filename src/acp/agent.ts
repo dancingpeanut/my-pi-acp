@@ -35,7 +35,7 @@ import {
   normalizePiAssistantText,
   normalizePiMessageText
 } from './translate/pi-messages.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { toolResultToText, toToolTitle } from './translate/pi-tools.js'
 import {
   bashCommand,
   bashExitCode,
@@ -1166,7 +1166,7 @@ export class PiAcpAgent implements ACPAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: toolName,
+              title: toToolTitle(toolName, toolInput),
               kind: toToolKind(toolName),
               status: isError ? 'failed' : 'completed',
               locations: toToolCallLocations(toolName, toolInput, params.cwd),

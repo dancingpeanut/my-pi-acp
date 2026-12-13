@@ -86,8 +86,18 @@
 
 ### 5. 双入口自动打包与内置挂载
 
-- `tsup.config.ts` 同时打包 `dist/index.js` 与零外部依赖扩展 `dist/pi-extensions/acp-plan-mode.js`。
-- `PiRpcProcess.spawn()` 自动通过 `resolveBuiltinPlanExtensionPath()` 解析并附加 `--extension <path>`（支持编译产物 `dist/` 与 `tsx` 开发测试环境直接运行）。
+- `tsup.config.ts` 同时打包 `dist/index.js` 与两个零外部依赖扩展 `dist/pi-extensions/acp-plan-mode.js`、`dist/pi-extensions/subagent.js`。
+- `PiRpcProcess.spawn()` 自动通过 `resolveBuiltinPlanExtensionPath()` 与 `resolveBuiltinSubagentExtensionPath()` 解析并附加 `--extension <path>`（支持编译产物 `dist/` 与 `tsx` 开发测试环境直接运行）。
+
+---
+
+### 6. 内置 Subagent 支持（Zed 与终端 `pi` CLI 双端共用）
+
+- **标准目录与免配置通用兜底**：在 `~/.pi/agent/agents/*.md`（用户级）与 `<cwd>/.pi/agents/*.md`（项目级，仅 `agentScope: "project" | "both"` 时加载，需确认或受信任项目）读取带 YAML frontmatter（`name` / `description` / `tools` / `model` / `thinking`）的 Agent 定义；同时内置免配置兜底 Agent **`general-purpose`**（省略 `agent` 时默认使用），无需事先创建 `.md` 文件即可直接调度。
+- **三种执行模式与运行时覆盖**：支持单任务（`{ agent?, task }`）、并行任务（`{ tasks }`，最多 8 个任务、4 并发）与串行链（`{ chain }`，支持 `{previous}` 占位符）；支持在调用顶层或单个任务上直接覆盖 `model`、`thinking`（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）、`tools` 与 `systemPrompt`（省略 `model`/`thinking` 时自动继承父会话设置）。
+- **权限与执行模式继承**：通过 `pi.events`（`acp-plan-mode:query-policy`）实时读取父会话的执行模式（`plan` / `ask` / `acceptEdits` / `bypassPermissions`）与目录白名单（`PI_ACP_ALLOWED_DIRS` + `/add-dir`），自动向子进程注入 `--extension acp-plan-mode`、对应模式标志与 `PI_ACP_SUBAGENT=1`；`Plan` 模式下子 Agent 强制严格只读（禁止修改工作区及父会话计划文件，并屏蔽父会话 Plan 提醒与交互工具）。
+- **ACP / Zed 展示优化**：`subagent` 工具在 Zed 中显示动态标题（如 `subagent: scout`、`subagent: parallel (2)`、`subagent: chain (3)`），流式推送当前子工具活动，并在结束时附加 turns / tokens / cost / model 汇总页脚。
+- **终端 `pi` CLI 共用**：`package.json` 已声明 `"pi": { "extensions": ["./dist/pi-extensions/subagent.js"] }`，可通过 `pi install <repo-path>` 或在 `~/.pi/agent/settings.json` 中加载 `./dist/pi-extensions/subagent.js`；同一事件总线具备防重复注册保护，不会与 `pi-acp` 自动注入冲突。
 
 ---
 
@@ -113,6 +123,8 @@
 | `--ask`                                 | 直接运行 `pi --extension ...` 时默认进入 `Ask` 模式（Zed 请改用 `default_config_options.mode`）          |
 | `--accept-edits`                        | 直接运行 `pi --extension ...` 时默认进入 `Accept Edits` 模式（Zed 请改用 `default_config_options.mode`） |
 | `PI_ACP_DISABLE_BUILTIN_PLAN_MODE=true` | 禁用适配器自动附加内置 `acp-plan-mode` 扩展                                                              |
+| `PI_ACP_DISABLE_BUILTIN_SUBAGENT=true`  | 禁用适配器自动附加内置 `subagent` 扩展                                                                   |
+| `PI_ACP_SUBAGENT_PI_COMMAND`            | 覆盖 `subagent` 扩展启动子 `pi` 进程的可执行命令（默认优先复用当前 pi CLI 或 `pi.cmd`/`pi`）             |
 | `PI_ACP_PLANS_DIR`                      | 自定义 Plan `.md` 文件存放目录（默认 `PI_CODING_AGENT_DIR/plans` 或 `~/.pi/agent/plans`）                |
 | `PI_ACP_ALLOWED_DIRS`                   | 额外放行的外部目录列表（按系统 `path.delimiter` 分隔，支持 `~` 与相对路径）                              |
 
