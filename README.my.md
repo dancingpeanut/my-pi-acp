@@ -14,11 +14,22 @@
 
 通过 ACP `configOptions`（`category: "mode"`）在 Zed 模式下拉框中暴露三个独立模式（新会话默认 `Bypass`），同时保留旧版 `modes`（思考深度）字段的兼容性：
 
-| 模式         | 定位             | 行为说明                                                                                                                                                                                                                                             |
-| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`Ask`**    | 写前确认         | `read`/`grep`/`find`/`ls` 及只读 `bash`/`powershell` 自动放行；`write`、`edit` 与非只读命令串行弹出确认卡（`Allow once` / `Allow all (switch to Bypass)` / `No, reject`）。点选 `Allow all` 会立即切到 `Bypass` 并自动放行同批并发排队中的后续调用。 |
-| **`Bypass`** | 全量执行（默认） | 与原生 `pi-acp` 一致，不拦截任何工具调用，直接执行。                                                                                                                                                                                                 |
-| **`Plan`**   | 只读规划与审批   | 禁止修改工作区文件，仅允许读写当前会话专属计划文件 `~/.pi/agent/plans/<sessionId>.md`；通过内置 `ask_user_question` 与 `exit_plan_mode` 工具驱动提问与审批；审批卡支持选择切到 `Bypass` 直接执行、`Ask` 逐步确认，或留在 `Plan` 模式。               |
+| 模式         | 定位             | 行为说明                                                                                                                                                                                                                                                  |
+| ------------ | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`Ask`**    | 写前确认         | 工作区内 `read`/`grep`/`find`/`ls` 及只读 `bash`/`powershell` 自动放行；工作区内 `write`/`edit`/非只读命令串行弹出确认卡（`Allow once` / `Allow all (switch to Bypass)` / `No, reject`）；访问工作区外路径统一触发外部路径确认卡（见下方工作区边界）。    |
+| **`Bypass`** | 全量执行（默认） | 工作区内所有工具与命令直接执行；访问工作区外路径（含文件读取与引用外部路径的命令）仍触发原生 `requestPermission` 确认卡。                                                                                                                                 |
+| **`Plan`**   | 只读规划与审批   | 禁止修改工作区文件，仅允许读写当前会话专属计划文件 `~/.pi/agent/plans/<sessionId>.md`；工作区内只读检查自动放行，访问工作区外路径弹窗确认；通过 `ask_user_question` 与 `exit_plan_mode` 驱动提问与审批，审批支持切到 `Bypass`、`Ask` 或留在 `Plan` 模式。 |
+
+#### 工作区路径边界与外部访问确认
+
+在 **`Bypass` / `Ask` / `Plan` 全部三种模式** 下，默认仅自动放行以下位置（均通过 `realpath` 解析防符号链接逃逸）：
+
+- 当前工作区 `cwd`；
+- 当前会话专属计划文件 `planFilePath`（`~/.pi/agent/plans/<sessionId>.md`）；
+- 当前会话文件 `sessionFile`（仅限只读检查，写入仍需确认）；
+- 通过环境变量 `PI_ACP_ALLOWED_DIRS` 或会话命令 `/add-dir` 显式授权的外部目录。
+
+当文件工具（`read`/`grep`/`find`/`ls`/`write`/`edit`）或 `bash`/`powershell` 命令访问上述范围外的路径时，会复用原生 `requestPermission` 弹出确认卡，提供 `Allow once` / `Allow directory for session` / `No, reject`（点选 `Allow directory for session` 会将目标目录持久化到当前会话分支的 `acp-plan-mode` 状态中，后续同目录访问自动放行）。无交互 UI 时按 Fail-Closed 拦截。
 
 #### 只读命令 4 层 Fail-Closed 判定（`checkPlanBashCommand()`）
 
@@ -83,13 +94,14 @@
 
 ### 斜杠命令（未从 `/` 补全列表隐藏）
 
-| 命令                                 | 说明                                                   |
-| ------------------------------------ | ------------------------------------------------------ |
-| `/mode:ask`                          | 幂等切换到 `Ask` 模式（无提示通知，供适配器/手动调用） |
-| `/plan:on`                           | 幂等切换到 `Plan` 模式                                 |
-| `/plan:off`                          | 幂等切换到 `Bypass` 模式                               |
-| `/plan [on \| off \| ask \| status]` | 手动切换或查看当前模式与计划文件路径                   |
-| `/plan:status`                       | 查看当前执行模式状态与 Plan 文件路径                   |
+| 命令                                                | 说明                                                   |
+| --------------------------------------------------- | ------------------------------------------------------ |
+| `/mode:ask`                                         | 幂等切换到 `Ask` 模式（无提示通知，供适配器/手动调用） |
+| `/plan:on`                                          | 幂等切换到 `Plan` 模式                                 |
+| `/plan:off`                                         | 幂等切换到 `Bypass` 模式                               |
+| `/plan [on \| off \| ask \| status]`                | 手动切换或查看当前模式与计划文件路径                   |
+| `/plan:status`                                      | 查看当前执行模式状态与 Plan 文件路径                   |
+| `/add-dir [path \| list \| remove <path> \| clear]` | 管理当前会话允许免确认访问的外部目录                   |
 
 ### Pi CLI Flag & 环境变量
 
@@ -99,6 +111,7 @@
 | `--ask`                                 | 直接运行 `pi --extension ...` 时默认进入 `Ask` 模式（Zed 请改用 `default_config_options.mode`）  |
 | `PI_ACP_DISABLE_BUILTIN_PLAN_MODE=true` | 禁用适配器自动附加内置 `acp-plan-mode` 扩展                                                      |
 | `PI_ACP_PLANS_DIR`                      | 自定义 Plan `.md` 文件存放目录（默认 `PI_CODING_AGENT_DIR/plans` 或 `~/.pi/agent/plans`）        |
+| `PI_ACP_ALLOWED_DIRS`                   | 额外放行的外部目录列表（按系统 `path.delimiter` 分隔，支持 `~` 与相对路径）                      |
 
 ---
 

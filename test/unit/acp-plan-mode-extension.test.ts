@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import acpPlanModeExtension, {
   ACP_MODE_STATUS_KEY,
+  ALLOW_EXTERNAL_DIR_OPTION,
   ALLOW_ONCE_OPTION,
   ALLOW_SESSION_BYPASS_OPTION,
   ASK_FORM_FALLBACK_TOKEN,
@@ -29,6 +30,7 @@ import acpPlanModeExtension, {
 function createHarness(opts?: {
   cwd?: string
   sessionId?: string
+  sessionFile?: string
   mode?: 'tui' | 'rpc'
   signal?: AbortSignal
   initialTools?: string[]
@@ -99,7 +101,8 @@ function createHarness(opts?: {
     },
     sessionManager: {
       getBranch: () => opts?.branchEntries ?? [],
-      getSessionId: () => opts?.sessionId ?? 'test-session-1'
+      getSessionId: () => opts?.sessionId ?? 'test-session-1',
+      getSessionFile: () => opts?.sessionFile
     }
   }
 
@@ -214,6 +217,7 @@ test('acp-plan-mode: option labels align with ACP permission option classificati
   assert.doesNotMatch(EXECUTE_PLAN_BYPASS_OPTION, rejectPattern)
   assert.doesNotMatch(EXECUTE_PLAN_ASK_OPTION, rejectPattern)
   assert.doesNotMatch(ALLOW_ONCE_OPTION, rejectPattern)
+  assert.doesNotMatch(ALLOW_EXTERNAL_DIR_OPTION, rejectPattern)
   assert.doesNotMatch(ALLOW_SESSION_BYPASS_OPTION, rejectPattern)
   assert.match(STAY_IN_PLAN_OPTION, /^No\b/i)
   assert.match(REJECT_ACTION_OPTION, /^No\b/i)
@@ -955,5 +959,205 @@ test('acp-plan-mode: forwards AbortSignal to ask_user_question, exit_plan_mode, 
     await h.runCommand('mode:ask')
     const abortedWrite = await h.emit('tool_call', { toolName: 'write', input: { path: 'b.ts' } })
     assert.equal(abortedWrite?.block, true)
+  })
+})
+
+test('acp-plan-mode: bypass mode auto-allows cwd, own plan/session read, and prompts on external paths', async () => {
+  await withTempPlansDir(async (plansDir, cwd) => {
+    const root = dirname(cwd)
+    const externalDir = join(root, 'external-repo')
+    const externalFile = join(externalDir, 'secret.txt')
+    const ownPlanFile = join(plansDir, 'bypass-boundary.md')
+    const ownSessionFile = join(root, 'sessions', 'bypass-boundary.jsonl')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(externalDir, { recursive: true })
+    mkdirSync(dirname(ownPlanFile), { recursive: true })
+    mkdirSync(dirname(ownSessionFile), { recursive: true })
+    writeFileSync(externalFile, 'secret\n', 'utf8')
+    writeFileSync(ownPlanFile, '# Plan\n', 'utf8')
+    writeFileSync(ownSessionFile, '{}\n', 'utf8')
+
+    const h = createHarness({
+      cwd,
+      sessionId: 'bypass-boundary',
+      sessionFile: ownSessionFile,
+      selectResults: [REJECT_ACTION_OPTION, ALLOW_ONCE_OPTION, REJECT_ACTION_OPTION, REJECT_ACTION_OPTION]
+    })
+    await h.emit('session_start', {})
+
+    // Inside cwd, own plan file, and read-only own session file are auto-allowed without prompting.
+    assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: 'src/index.ts' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'write', input: { path: 'src/index.ts' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'grep', input: { pattern: 'foo' } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: ownPlanFile } }), undefined)
+    assert.equal(await h.emit('tool_call', { toolName: 'read', input: { path: ownSessionFile } }), undefined)
+    assert.equal(
+      await h.emit('tool_call', { toolName: 'bash', input: { command: `cat "${ownSessionFile}"` } }),
+      undefined
+    )
+    assert.equal(h.selectCalls.length, 0)
+
+    // External read prompts; reject blocks, allow once passes once.
+    const rejectedRead = await h.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
+    assert.equal(rejectedRead?.block, true)
+    assert.deepEqual(h.selectCalls[0]?.options, [ALLOW_ONCE_OPTION, ALLOW_EXTERNAL_DIR_OPTION, REJECT_ACTION_OPTION])
+
+    const allowedOnceRead = await h.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
+    assert.equal(allowedOnceRead, undefined)
+
+    // External bash and writing to own sessionFile both prompt.
+    const rejectedBash = await h.emit('tool_call', { toolName: 'bash', input: { command: `cat "${externalFile}"` } })
+    assert.equal(rejectedBash?.block, true)
+
+    const rejectedSessionWrite = await h.emit('tool_call', { toolName: 'write', input: { path: ownSessionFile } })
+    assert.equal(rejectedSessionWrite?.block, true)
+    assert.equal(h.selectCalls.length, 4)
+  })
+})
+
+test('acp-plan-mode: "Allow directory for session" serializes concurrent calls, persists, and restores', async () => {
+  await withTempPlansDir(async (_plansDir, cwd) => {
+    const root = dirname(cwd)
+    const externalDir = join(root, 'shared-lib')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(externalDir, { recursive: true })
+
+    let releaseFirst: ((choice: string | undefined) => void) | undefined
+    let notifyFirstReady: (() => void) | undefined
+    const firstReady = new Promise<void>(resolve => {
+      notifyFirstReady = resolve
+    })
+
+    const h = createHarness({
+      cwd,
+      sessionId: 'ext-concurrent',
+      onSelect: (_title, _options, index) => {
+        assert.equal(index, 0)
+        notifyFirstReady?.()
+        return new Promise<string | undefined>(resolve => {
+          releaseFirst = resolve
+        })
+      }
+    })
+    await h.emit('session_start', {})
+
+    const call1 = h.emit('tool_call', { toolName: 'read', input: { path: join(externalDir, 'a.ts') } })
+    await firstReady
+    const call2 = h.emit('tool_call', { toolName: 'read', input: { path: join(externalDir, 'b.ts') } })
+
+    assert.equal(h.selectCalls.length, 1)
+    releaseFirst?.(ALLOW_EXTERNAL_DIR_OPTION)
+
+    assert.equal(await call1, undefined)
+    assert.equal(await call2, undefined)
+    assert.equal(h.selectCalls.length, 1)
+    assert.equal(
+      await h.emit('tool_call', { toolName: 'write', input: { path: join(externalDir, 'c.ts') } }),
+      undefined
+    )
+    assert.equal(h.selectCalls.length, 1)
+
+    const persisted = h.appended.at(-1)?.data as { allowedDirs?: string[] } | undefined
+    assert.equal(persisted?.allowedDirs?.length, 1)
+
+    // Restoring from branch preserves allowedDirs without re-prompting.
+    const restored = createHarness({
+      cwd,
+      sessionId: 'ext-concurrent',
+      branchEntries: [{ type: 'custom', customType: PLAN_ENTRY_TYPE, data: persisted }]
+    })
+    await restored.emit('session_start', {})
+    assert.equal(
+      await restored.emit('tool_call', { toolName: 'read', input: { path: join(externalDir, 'd.ts') } }),
+      undefined
+    )
+    assert.equal(restored.selectCalls.length, 0)
+  })
+})
+
+test('acp-plan-mode: external path gate interacts cleanly with Plan, Ask, headless, /add-dir, and env allowlist', async () => {
+  await withTempPlansDir(async (_plansDir, cwd) => {
+    const root = dirname(cwd)
+    const externalDir = join(root, 'external-docs')
+    const envDir = join(root, 'env-allowed')
+    const externalFile = join(externalDir, 'readme.md')
+    const externalTxt = join(externalDir, 'notes.txt')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(externalDir, { recursive: true })
+    mkdirSync(envDir, { recursive: true })
+    writeFileSync(externalFile, '# Docs\n', 'utf8')
+    writeFileSync(externalTxt, 'notes\n', 'utf8')
+
+    // Plan mode: external read & read-only external bash prompt; external write & mutating bash stay blocked.
+    const planH = createHarness({
+      cwd,
+      sessionId: 'plan-ext',
+      selectResults: [ALLOW_ONCE_OPTION, REJECT_ACTION_OPTION]
+    })
+    await planH.emit('session_start', {})
+    await planH.runCommand('plan:on')
+    assert.equal(await planH.emit('tool_call', { toolName: 'read', input: { path: externalFile } }), undefined)
+    const planBashExt = await planH.emit('tool_call', {
+      toolName: 'bash',
+      input: { command: `cat "${externalFile}"` }
+    })
+    assert.equal(planBashExt?.block, true)
+    assert.equal(planH.selectCalls.length, 2)
+    const planExtWrite = await planH.emit('tool_call', { toolName: 'write', input: { path: externalFile } })
+    assert.equal(planExtWrite?.block, true)
+    assert.equal(planH.selectCalls.length, 2)
+
+    // Ask mode: external write prompts ONCE (no double prompt) and Allow directory keeps mode as ask.
+    const askH = createHarness({
+      cwd,
+      sessionId: 'ask-ext',
+      selectResults: [ALLOW_EXTERNAL_DIR_OPTION, ALLOW_ONCE_OPTION]
+    })
+    await askH.emit('session_start', {})
+    await askH.runCommand('mode:ask')
+    assert.equal(await askH.emit('tool_call', { toolName: 'write', input: { path: externalFile } }), undefined)
+    assert.equal(askH.selectCalls.length, 1)
+    assert.deepEqual(askH.statuses.at(-1), { key: ACP_MODE_STATUS_KEY, text: 'ask' })
+    assert.equal(await askH.emit('tool_call', { toolName: 'write', input: { path: externalTxt } }), undefined)
+    assert.equal(askH.selectCalls.length, 2)
+
+    // Headless fails closed even in Bypass mode.
+    const headless = createHarness({ cwd, sessionId: 'headless-ext', hasUI: false })
+    await headless.emit('session_start', {})
+    const headlessRead = await headless.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
+    assert.equal(headlessRead?.block, true)
+    assert.match(headlessRead?.reason ?? '', /interactive UI is unavailable/)
+
+    // /add-dir manages session allowlist without touching LLM context or active tools, and PI_ACP_ALLOWED_DIRS works.
+    const prevAllowed = process.env.PI_ACP_ALLOWED_DIRS
+    process.env.PI_ACP_ALLOWED_DIRS = envDir
+    try {
+      const cmdH = createHarness({ cwd, sessionId: 'add-dir-cmd', selectResult: REJECT_ACTION_OPTION })
+      await cmdH.emit('session_start', {})
+      assert.equal(await cmdH.emit('tool_call', { toolName: 'read', input: { path: join(envDir, 'x.ts') } }), undefined)
+
+      await cmdH.runCommand('add-dir', externalFile)
+      assert.equal(cmdH.notifications.at(-1)?.type, 'warning')
+
+      await cmdH.runCommand('add-dir', externalDir)
+      assert.equal(await cmdH.emit('tool_call', { toolName: 'read', input: { path: externalFile } }), undefined)
+      await cmdH.runCommand('add-dir', 'list')
+      assert.match(cmdH.notifications.at(-1)?.message ?? '', /PI_ACP_ALLOWED_DIRS/)
+
+      await cmdH.runCommand('add-dir', `remove "${externalDir}"`)
+      const afterRemove = await cmdH.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
+      assert.equal(afterRemove?.block, true)
+
+      await cmdH.runCommand('add-dir', externalDir)
+      await cmdH.runCommand('add-dir', 'clear')
+      const afterClear = await cmdH.emit('tool_call', { toolName: 'read', input: { path: externalFile } })
+      assert.equal(afterClear?.block, true)
+
+      assert.equal(cmdH.hasEventHandler('context'), false)
+      assert.equal(cmdH.getSetActiveToolsCallCount(), 0)
+    } finally {
+      if (prevAllowed === undefined) delete process.env.PI_ACP_ALLOWED_DIRS
+      else process.env.PI_ACP_ALLOWED_DIRS = prevAllowed
+    }
   })
 })

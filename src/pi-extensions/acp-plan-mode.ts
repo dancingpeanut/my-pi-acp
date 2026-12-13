@@ -1,12 +1,17 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
   buildBypassTransitionReminder,
   buildPlanFilePath,
   buildPlanModeReminder,
   checkPlanBashCommand,
+  checkWorkspacePathAccess,
   extractPlanSteps,
+  findExternalPathInShellCommand,
   isPlanFilePath,
+  isSameResolvedPath,
+  normalizeToolTargetPath,
+  resolveAllowedDirsFromEnv,
   type PlanExecutionMode
 } from './plan-utils.js'
 
@@ -21,6 +26,7 @@ export const EXECUTE_PLAN_OPTION = EXECUTE_PLAN_BYPASS_OPTION
 export const EXECUTE_PLAN_ASK_OPTION = 'Approve & execute (Ask before writes)'
 export const STAY_IN_PLAN_OPTION = 'No, stay in Plan mode'
 export const ALLOW_ONCE_OPTION = 'Allow once'
+export const ALLOW_EXTERNAL_DIR_OPTION = 'Allow directory for session'
 export const ALLOW_SESSION_BYPASS_OPTION = 'Allow all (switch to Bypass)'
 export const REJECT_ACTION_OPTION = 'No, reject'
 export const CANCEL_QUESTION_OPTION = 'Cancel — reply in chat instead'
@@ -54,6 +60,7 @@ export interface PiExtensionContext {
     getBranch?: () => PiSessionEntry[]
     getEntries?: () => PiSessionEntry[]
     getSessionId?: () => string
+    getSessionFile?: () => string | undefined
   }
 }
 
@@ -179,6 +186,7 @@ export interface PiExtensionAPI {
 interface PersistedPlanState {
   mode?: unknown
   planFilePath?: unknown
+  allowedDirs?: unknown
   pendingExitPlanReminder?: unknown
   pendingBypassReminder?: unknown
 }
@@ -371,6 +379,7 @@ function foldFormAnswers(
 export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   let mode: PlanExecutionMode = 'bypass'
   let planFilePath: string | undefined
+  let allowedDirs: string[] = []
   let planReminderSentInMode = false
   let hasUnclosedPlanReminder = false
   let pendingExitPlanReminder = false
@@ -385,10 +394,58 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
     return planFilePath
   }
 
+  function getKnownPlanFilePath(ctx: PiExtensionContext): string | undefined {
+    if (planFilePath) return planFilePath
+    const sessionId = ctx.sessionManager.getSessionId?.()
+    return typeof sessionId === 'string' && sessionId.trim() ? buildPlanFilePath(sessionId) : undefined
+  }
+
+  function stripArgQuotes(raw: string): string {
+    const trimmed = raw.trim()
+    if (
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    ) {
+      return trimmed.slice(1, -1).trim()
+    }
+    return trimmed
+  }
+
+  function getEffectiveAllowedDirs(cwd: string): string[] {
+    return [...resolveAllowedDirsFromEnv(cwd), ...allowedDirs]
+  }
+
+  function addAllowedDir(
+    rawDir: string,
+    cwd: string
+  ): { ok: true; dir: string; added: boolean } | { ok: false; error: string } {
+    const cleaned = stripArgQuotes(rawDir)
+    if (!cleaned) {
+      return { ok: false, error: 'Usage: /add-dir <path> | list | remove <path> | clear' }
+    }
+    const resolved = normalizeToolTargetPath(cleaned, cwd)
+    if (existsSync(resolved)) {
+      try {
+        if (!statSync(resolved).isDirectory()) {
+          return { ok: false, error: `Not a directory: ${resolved}` }
+        }
+      } catch {
+        // Ignore stat error and treat the resolved target as a directory entry.
+      }
+    }
+    if (allowedDirs.some(existing => isSameResolvedPath(existing, resolved))) {
+      return { ok: true, dir: resolved, added: false }
+    }
+    allowedDirs.push(resolved)
+    persistState()
+    return { ok: true, dir: resolved, added: true }
+  }
+
   function persistState(): void {
     pi.appendEntry(PLAN_ENTRY_TYPE, {
       mode,
       ...(planFilePath ? { planFilePath } : {}),
+      ...(allowedDirs.length > 0 ? { allowedDirs: [...allowedDirs] } : {}),
       ...(pendingExitPlanReminder ? { pendingExitPlanReminder: true } : {})
     })
   }
@@ -443,6 +500,41 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
     })
   }
 
+  function requestExternalPathApproval(
+    params: {
+      promptTitle: string
+      rejectReason: string
+      headlessReason: string
+      suggestedDir: string | null
+      cwd: string
+      recheck: () => boolean
+    },
+    ctx: PiExtensionContext
+  ): Promise<{ block?: boolean; reason?: string } | void> {
+    return withAskApprovalLock(async () => {
+      if (params.recheck()) return
+      if (!ctx.hasUI) {
+        return { block: true, reason: params.headlessReason }
+      }
+      if (ctx.signal?.aborted) {
+        return { block: true, reason: params.rejectReason }
+      }
+      const options = params.suggestedDir
+        ? [ALLOW_ONCE_OPTION, ALLOW_EXTERNAL_DIR_OPTION, REJECT_ACTION_OPTION]
+        : [ALLOW_ONCE_OPTION, REJECT_ACTION_OPTION]
+      const choice = await ctx.ui.select(params.promptTitle, options, ctx.signal ? { signal: ctx.signal } : undefined)
+      if (ctx.signal?.aborted) {
+        return { block: true, reason: params.rejectReason }
+      }
+      if (choice === ALLOW_ONCE_OPTION) return
+      if (choice === ALLOW_EXTERNAL_DIR_OPTION && params.suggestedDir) {
+        addAllowedDir(params.suggestedDir, params.cwd)
+        return
+      }
+      return { block: true, reason: params.rejectReason }
+    })
+  }
+
   // Keep the declared tool list and system prompt constant across mode switches (and never
   // filter prior context messages) so providers retain their prefix prompt cache across Ask ↔ Bypass ↔ Plan.
   function setMode(
@@ -490,6 +582,7 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   function restoreFromBranch(ctx: PiExtensionContext): void {
     mode = pi.getFlag('plan') === true ? 'plan' : pi.getFlag('ask') === true ? 'ask' : 'bypass'
     planFilePath = undefined
+    allowedDirs = []
     planReminderSentInMode = false
     hasUnclosedPlanReminder = false
     pendingExitPlanReminder = false
@@ -513,6 +606,9 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
       if (typeof data?.planFilePath === 'string' && data.planFilePath.trim()) {
         planFilePath = data.planFilePath.trim()
       }
+      allowedDirs = Array.isArray(data?.allowedDirs)
+        ? data.allowedDirs.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map(d => d.trim())
+        : []
       const hasPendingExit = data?.pendingExitPlanReminder === true || data?.pendingBypassReminder === true
       pendingExitPlanReminder = mode !== 'plan' && hasPendingExit
       if (mode !== 'plan' && !hasPendingExit) {
@@ -591,6 +687,64 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
         return
       }
       ctx.ui.notify('Usage: /plan [on|off|ask|status]', 'info')
+    }
+  })
+
+  pi.registerCommand('add-dir', {
+    description: 'Allow an external directory for this session (/add-dir <path> | list | remove <path> | clear)',
+    handler: async (args, ctx) => {
+      const cwd = ctx.cwd ?? process.cwd()
+      const trimmed = args.trim()
+      const lower = trimmed.toLowerCase()
+
+      if (!trimmed || lower === 'list' || lower === 'status') {
+        const envDirs = resolveAllowedDirsFromEnv(cwd)
+        const lines = [`Workspace: ${cwd}`]
+        if (envDirs.length > 0) lines.push(`Env (PI_ACP_ALLOWED_DIRS): ${envDirs.join(', ')}`)
+        lines.push(`Session (/add-dir): ${allowedDirs.length > 0 ? allowedDirs.join(', ') : '(none)'}`)
+        ctx.ui.notify(lines.join('\n'), 'info')
+        return
+      }
+
+      if (lower === 'clear') {
+        if (allowedDirs.length > 0) {
+          allowedDirs = []
+          persistState()
+        }
+        ctx.ui.notify('Cleared session allowed external directories.', 'info')
+        return
+      }
+
+      const removeMatch = /^(?:remove|rm)(?:\s+([\s\S]+))?$/i.exec(trimmed)
+      if (removeMatch) {
+        const rawTarget = stripArgQuotes(removeMatch[1] ?? '')
+        if (!rawTarget) {
+          ctx.ui.notify('Usage: /add-dir remove <path>', 'info')
+          return
+        }
+        const resolved = normalizeToolTargetPath(rawTarget, cwd)
+        const next = allowedDirs.filter(dir => !isSameResolvedPath(dir, resolved))
+        if (next.length === allowedDirs.length) {
+          ctx.ui.notify(`Directory is not in session allowlist: ${resolved}`, 'info')
+          return
+        }
+        allowedDirs = next
+        persistState()
+        ctx.ui.notify(`Removed external directory from session: ${resolved}`, 'info')
+        return
+      }
+
+      const added = addAllowedDir(trimmed, cwd)
+      if (!added.ok) {
+        ctx.ui.notify(added.error, 'warning')
+        return
+      }
+      ctx.ui.notify(
+        added.added
+          ? `Added external directory for this session: ${added.dir}`
+          : `Directory already allowed for this session: ${added.dir}`,
+        'info'
+      )
     }
   })
 
@@ -784,28 +938,97 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
   })
 
   pi.on('tool_call', async (event, ctx) => {
-    if (mode === 'bypass') return
+    const cwd = ctx.cwd ?? process.cwd()
+    const knownPlanFile = getKnownPlanFilePath(ctx)
+    const sessionFilePath = ctx.sessionManager.getSessionFile?.()
 
-    if (mode === 'ask') {
-      if (event.toolName === 'write' || event.toolName === 'edit') {
-        const targetPath = getToolPathInput(event.input) || '(unknown path)'
-        return await requestAskApproval(
-          `Allow ${event.toolName} on ${targetPath}?`,
-          `User rejected ${event.toolName} on ${targetPath} in Ask mode. Stop and ask the user how to proceed.`,
-          'Ask mode active: interactive UI is unavailable to approve file modifications. Switch to Bypass mode to allow unattended edits.',
-          ctx
-        )
+    if (
+      event.toolName === 'read' ||
+      event.toolName === 'grep' ||
+      event.toolName === 'find' ||
+      event.toolName === 'ls'
+    ) {
+      const targetPath = getToolPathInput(event.input)
+      if (!targetPath.trim()) return
+
+      const check = checkWorkspacePathAccess(targetPath, {
+        cwd,
+        allowedDirs: getEffectiveAllowedDirs(cwd),
+        planFilePath: knownPlanFile,
+        sessionFilePath,
+        allowSessionFile: true
+      })
+      if (check.allowed) return
+
+      return await requestExternalPathApproval(
+        {
+          promptTitle: `Allow ${event.toolName} outside workspace (${check.resolvedPath})?`,
+          rejectReason: `User rejected ${event.toolName} on external path ${check.resolvedPath}. Stop and ask the user how to proceed.`,
+          headlessReason: `External path access blocked (${check.resolvedPath}): interactive UI is unavailable. Add the directory via PI_ACP_ALLOWED_DIRS or /add-dir.`,
+          suggestedDir: check.suggestedDir,
+          cwd,
+          recheck: () =>
+            checkWorkspacePathAccess(targetPath, {
+              cwd,
+              allowedDirs: getEffectiveAllowedDirs(cwd),
+              planFilePath: knownPlanFile,
+              sessionFilePath,
+              allowSessionFile: true
+            }).allowed
+        },
+        ctx
+      )
+    }
+
+    if (event.toolName === 'write' || event.toolName === 'edit') {
+      const targetPath = getToolPathInput(event.input)
+
+      if (mode === 'plan') {
+        const currentPlanFile = ensurePlanFilePath(ctx)
+        if (targetPath && isPlanFilePath(targetPath, currentPlanFile, cwd)) {
+          planFileWrittenInRun = true
+          return
+        }
+        return {
+          block: true,
+          reason: `Plan mode active: only the plan file \`${currentPlanFile}\` can be written or edited. Switch to Bypass or Ask mode to modify workspace files.`
+        }
       }
 
-      if (event.toolName === 'bash' || event.toolName === 'powershell') {
-        const command = typeof event.input.command === 'string' ? event.input.command : ''
-        if (checkPlanBashCommand(command).safe) return
+      if (targetPath.trim()) {
+        const check = checkWorkspacePathAccess(targetPath, {
+          cwd,
+          allowedDirs: getEffectiveAllowedDirs(cwd),
+          planFilePath: knownPlanFile,
+          allowSessionFile: false
+        })
+        if (!check.allowed) {
+          return await requestExternalPathApproval(
+            {
+              promptTitle: `Allow ${event.toolName} outside workspace (${check.resolvedPath})?`,
+              rejectReason: `User rejected ${event.toolName} on external path ${check.resolvedPath}. Stop and ask the user how to proceed.`,
+              headlessReason: `External path write blocked (${check.resolvedPath}): interactive UI is unavailable. Add the directory via PI_ACP_ALLOWED_DIRS or /add-dir.`,
+              suggestedDir: check.suggestedDir,
+              cwd,
+              recheck: () =>
+                checkWorkspacePathAccess(targetPath, {
+                  cwd,
+                  allowedDirs: getEffectiveAllowedDirs(cwd),
+                  planFilePath: knownPlanFile,
+                  allowSessionFile: false
+                }).allowed
+            },
+            ctx
+          )
+        }
+      }
 
-        const preview = truncateSingleLine(command, 160, '(empty command)')
+      if (mode === 'ask') {
+        const displayPath = targetPath || '(unknown path)'
         return await requestAskApproval(
-          `Allow ${event.toolName}: ${preview}?`,
-          `User rejected ${event.toolName} command in Ask mode: ${preview}. Stop and ask the user how to proceed.`,
-          'Ask mode active: interactive UI is unavailable to approve mutating shell commands. Switch to Bypass mode to allow unattended execution.',
+          `Allow ${event.toolName} on ${displayPath}?`,
+          `User rejected ${event.toolName} on ${displayPath} in Ask mode. Stop and ask the user how to proceed.`,
+          'Ask mode active: interactive UI is unavailable to approve file modifications. Switch to Bypass mode to allow unattended edits.',
           ctx
         )
       }
@@ -813,27 +1036,80 @@ export default function acpPlanModeExtension(pi: PiExtensionAPI): void {
       return
     }
 
-    if (event.toolName === 'write' || event.toolName === 'edit') {
-      const currentPlanFile = ensurePlanFilePath(ctx)
-      const targetPath = getToolPathInput(event.input)
-      const cwd = ctx.cwd ?? process.cwd()
+    if (event.toolName === 'bash' || event.toolName === 'powershell') {
+      const command = typeof event.input.command === 'string' ? event.input.command : ''
+      const bashCheck = checkPlanBashCommand(command)
+      const preview = truncateSingleLine(command, 160, '(empty command)')
 
-      if (targetPath && isPlanFilePath(targetPath, currentPlanFile, cwd)) {
-        planFileWrittenInRun = true
+      if (mode === 'plan') {
+        if (!bashCheck.safe) {
+          return { block: true, reason: bashCheck.reason }
+        }
+        const ext = findExternalPathInShellCommand(command, {
+          cwd,
+          allowedDirs: getEffectiveAllowedDirs(cwd),
+          planFilePath: knownPlanFile,
+          sessionFilePath,
+          allowSessionFile: true
+        })
+        if (ext) {
+          return await requestExternalPathApproval(
+            {
+              promptTitle: `Allow ${event.toolName} accessing outside workspace (${ext.resolvedPath}): ${preview}?`,
+              rejectReason: `User rejected ${event.toolName} accessing external path ${ext.resolvedPath}. Stop and ask the user how to proceed.`,
+              headlessReason: `External path access blocked (${ext.resolvedPath}): interactive UI is unavailable. Add the directory via PI_ACP_ALLOWED_DIRS or /add-dir.`,
+              suggestedDir: ext.suggestedDir,
+              cwd,
+              recheck: () =>
+                findExternalPathInShellCommand(command, {
+                  cwd,
+                  allowedDirs: getEffectiveAllowedDirs(cwd),
+                  planFilePath: knownPlanFile,
+                  sessionFilePath,
+                  allowSessionFile: true
+                }) === null
+            },
+            ctx
+          )
+        }
         return
       }
 
-      return {
-        block: true,
-        reason: `Plan mode active: only the plan file \`${currentPlanFile}\` can be written or edited. Switch to Bypass or Ask mode to modify workspace files.`
+      const ext = findExternalPathInShellCommand(command, {
+        cwd,
+        allowedDirs: getEffectiveAllowedDirs(cwd),
+        planFilePath: knownPlanFile,
+        sessionFilePath,
+        allowSessionFile: bashCheck.safe
+      })
+      if (ext) {
+        return await requestExternalPathApproval(
+          {
+            promptTitle: `Allow ${event.toolName} accessing outside workspace (${ext.resolvedPath}): ${preview}?`,
+            rejectReason: `User rejected ${event.toolName} accessing external path ${ext.resolvedPath}. Stop and ask the user how to proceed.`,
+            headlessReason: `External path access blocked (${ext.resolvedPath}): interactive UI is unavailable. Add the directory via PI_ACP_ALLOWED_DIRS or /add-dir.`,
+            suggestedDir: ext.suggestedDir,
+            cwd,
+            recheck: () =>
+              findExternalPathInShellCommand(command, {
+                cwd,
+                allowedDirs: getEffectiveAllowedDirs(cwd),
+                planFilePath: knownPlanFile,
+                sessionFilePath,
+                allowSessionFile: bashCheck.safe
+              }) === null
+          },
+          ctx
+        )
       }
-    }
 
-    if (event.toolName === 'bash' || event.toolName === 'powershell') {
-      const command = typeof event.input.command === 'string' ? event.input.command : ''
-      const check = checkPlanBashCommand(command)
-      if (!check.safe) {
-        return { block: true, reason: check.reason }
+      if (mode === 'ask' && !bashCheck.safe) {
+        return await requestAskApproval(
+          `Allow ${event.toolName}: ${preview}?`,
+          `User rejected ${event.toolName} command in Ask mode: ${preview}. Stop and ask the user how to proceed.`,
+          'Ask mode active: interactive UI is unavailable to approve mutating shell commands. Switch to Bypass mode to allow unattended execution.',
+          ctx
+        )
       }
     }
   })

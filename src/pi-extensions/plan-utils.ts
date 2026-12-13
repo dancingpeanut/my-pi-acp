@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 
 export type PlanExecutionMode = 'ask' | 'bypass' | 'plan'
 
@@ -203,6 +203,32 @@ function resolveWithRealpath(absPath: string): string {
   }
 }
 
+function isFilesystemRoot(absPath: string): boolean {
+  const norm = normalize(absPath)
+  return dirname(norm) === norm
+}
+
+function normalizeComparablePath(absPath: string, platform: NodeJS.Platform = process.platform): string {
+  const slashes = absPath.replace(/\\/g, '/')
+  if (platform === 'win32') {
+    const lower = slashes.toLowerCase()
+    if (/^[a-z]:\/$/.test(lower)) return lower
+    return lower.replace(/\/+$/, '') || '/'
+  }
+  return slashes === '/' ? '/' : slashes.replace(/\/+$/, '') || '/'
+}
+
+function stripMatchingOuterQuotes(value: string): string {
+  const trimmed = value.trim()
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
 export function resolvePlanDir(env: NodeJS.ProcessEnv = process.env, homeDir: string = homedir()): string {
   const overrideDir = env.PI_ACP_PLANS_DIR?.trim()
   if (overrideDir) {
@@ -231,15 +257,48 @@ export function buildPlanFilePath(
   return join(plansDir, `${stem}.md`)
 }
 
-/** Mirror Pi's path normalization (`@` prefix, unicode spaces, `~`, cwd-relative resolution) plus symlink resolution. */
-export function normalizeToolTargetPath(rawPath: string, cwd: string, homeDir: string = homedir()): string {
+/** Mirror Pi's path normalization (`@` prefix, unicode spaces, `~`, Git Bash `/c/...`, cwd-relative) plus symlink resolution. */
+export function normalizeToolTargetPath(
+  rawPath: string,
+  cwd: string,
+  homeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
   let cleaned = rawPath.trim().replace(UNICODE_SPACES, ' ')
   if (cleaned.startsWith('@')) {
     cleaned = cleaned.slice(1)
   }
   cleaned = expandTildePath(cleaned, homeDir)
+  if (platform === 'win32') {
+    const msysMatch = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(cleaned)
+    if (msysMatch) {
+      cleaned = `${msysMatch[1].toUpperCase()}:/${msysMatch[2] ?? ''}`
+    }
+  }
   const absolute = isAbsolute(cleaned) ? normalize(cleaned) : resolve(cwd, cleaned)
   return resolveWithRealpath(absolute)
+}
+
+export function isSameResolvedPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  return normalizeComparablePath(a, platform) === normalizeComparablePath(b, platform)
+}
+
+export function isPathWithinDir(
+  targetPath: string,
+  dirPath: string,
+  cwd: string,
+  opts?: { homeDir?: string; platform?: NodeJS.Platform }
+): boolean {
+  if (!targetPath.trim() || !dirPath.trim()) return false
+
+  const homeDir = opts?.homeDir ?? homedir()
+  const platform = opts?.platform ?? process.platform
+  const target = normalizeComparablePath(normalizeToolTargetPath(targetPath, cwd, homeDir, platform), platform)
+  const dir = normalizeComparablePath(normalizeToolTargetPath(dirPath, cwd, homeDir, platform), platform)
+
+  if (target === dir) return true
+  const prefix = dir.endsWith('/') ? dir : `${dir}/`
+  return target.startsWith(prefix)
 }
 
 export function isPlanFilePath(
@@ -252,13 +311,354 @@ export function isPlanFilePath(
 
   const homeDir = opts?.homeDir ?? homedir()
   const platform = opts?.platform ?? process.platform
-  const target = normalizeToolTargetPath(inputPath, cwd, homeDir)
-  const plan = normalizeToolTargetPath(planFilePath, cwd, homeDir)
+  const target = normalizeToolTargetPath(inputPath, cwd, homeDir, platform)
+  const plan = normalizeToolTargetPath(planFilePath, cwd, homeDir, platform)
+  return isSameResolvedPath(target, plan, platform)
+}
 
-  if (platform === 'win32') {
-    return target.replace(/\\/g, '/').toLowerCase() === plan.replace(/\\/g, '/').toLowerCase()
+export function resolveAllowedDirsFromEnv(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts?: { homeDir?: string; platform?: NodeJS.Platform; delimiter?: string }
+): string[] {
+  const raw = env.PI_ACP_ALLOWED_DIRS?.trim()
+  if (!raw) return []
+
+  const homeDir = opts?.homeDir ?? homedir()
+  const platform = opts?.platform ?? process.platform
+  const sep = opts?.delimiter ?? delimiter
+  const seen = new Set<string>()
+  const dirs: string[] = []
+
+  for (const part of raw.split(sep)) {
+    const cleaned = stripMatchingOuterQuotes(part)
+    if (!cleaned) continue
+    const resolved = normalizeToolTargetPath(cleaned, cwd, homeDir, platform)
+    const key = normalizeComparablePath(resolved, platform)
+    if (seen.has(key)) continue
+    seen.add(key)
+    dirs.push(resolved)
   }
-  return target === plan
+
+  return dirs
+}
+
+export interface WorkspaceAccessOptions {
+  cwd: string
+  allowedDirs?: readonly string[]
+  planFilePath?: string
+  sessionFilePath?: string
+  allowSessionFile?: boolean
+  homeDir?: string
+  platform?: NodeJS.Platform
+}
+
+export interface WorkspacePathCheckResult {
+  allowed: boolean
+  resolvedPath: string
+  suggestedDir: string | null
+}
+
+export function checkWorkspacePathAccess(inputPath: string, opts: WorkspaceAccessOptions): WorkspacePathCheckResult {
+  const homeDir = opts.homeDir ?? homedir()
+  const platform = opts.platform ?? process.platform
+  const resolvedPath = normalizeToolTargetPath(inputPath, opts.cwd, homeDir, platform)
+  const pathOpts = { homeDir, platform }
+
+  if (isPathWithinDir(resolvedPath, opts.cwd, opts.cwd, pathOpts)) {
+    return { allowed: true, resolvedPath, suggestedDir: null }
+  }
+
+  for (const dir of opts.allowedDirs ?? []) {
+    if (isPathWithinDir(resolvedPath, dir, opts.cwd, pathOpts)) {
+      return { allowed: true, resolvedPath, suggestedDir: null }
+    }
+  }
+
+  if (opts.planFilePath && isPlanFilePath(resolvedPath, opts.planFilePath, opts.cwd, pathOpts)) {
+    return { allowed: true, resolvedPath, suggestedDir: null }
+  }
+
+  if (
+    opts.allowSessionFile !== false &&
+    opts.sessionFilePath &&
+    isPlanFilePath(resolvedPath, opts.sessionFilePath, opts.cwd, pathOpts)
+  ) {
+    return { allowed: true, resolvedPath, suggestedDir: null }
+  }
+
+  let candidate = dirname(resolvedPath)
+  try {
+    if (statSync(resolvedPath).isDirectory()) {
+      candidate = resolvedPath
+    }
+  } catch {
+    // Non-existent path defaults to its parent directory.
+  }
+
+  return {
+    allowed: false,
+    resolvedPath,
+    suggestedDir: isFilesystemRoot(candidate) ? null : candidate
+  }
+}
+
+const VIRTUAL_DEVICE_PATHS = new Set(['/dev/null', '/dev/stdin', '/dev/stdout', '/dev/stderr', '/dev/zero'])
+
+const SEARCH_PATTERN_COMMANDS = new Set(['grep', 'rg', 'select-string'])
+const SEARCH_VALUE_FLAGS = new Set([
+  '-g',
+  '--glob',
+  '--iglob',
+  '-t',
+  '--type',
+  '-T',
+  '--type-not',
+  '-m',
+  '--max-count',
+  '-A',
+  '--after-context',
+  '-B',
+  '--before-context',
+  '-C',
+  '--context',
+  '-d',
+  '--max-depth',
+  '--color',
+  '--encoding',
+  '-E',
+  '-j',
+  '--threads',
+  '--sort',
+  '--sortr',
+  '-M',
+  '--max-columns'
+])
+const DELIMITER_VALUE_FLAGS = new Set(['-d', '-t', '--delimiter', '--output-delimiter'])
+const DELIMITER_FLAG_COMMANDS = new Set(['cut', 'sort', 'column'])
+
+function splitShellSegmentsTokens(command: string, backslashEscapes: boolean): string[][] {
+  const segments: string[][] = []
+  let tokens: string[] = []
+  let current = ''
+  let inSingle = false
+  let inDouble = false
+  let escaped = false
+
+  const flushToken = () => {
+    if (current.length > 0) {
+      tokens.push(current)
+      current = ''
+    }
+  }
+
+  const flushSegment = () => {
+    flushToken()
+    if (tokens.length > 0) {
+      segments.push(tokens)
+      tokens = []
+    }
+  }
+
+  for (const ch of command) {
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (backslashEscapes && !inSingle && ch === '\\') {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle
+      current += ch
+      continue
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble
+      current += ch
+      continue
+    }
+    if (!inSingle && !inDouble) {
+      if (
+        ch === ';' ||
+        ch === '&' ||
+        ch === '|' ||
+        ch === '\n' ||
+        ch === '\r' ||
+        ch === '`' ||
+        ch === '(' ||
+        ch === ')'
+      ) {
+        flushSegment()
+        continue
+      }
+      if (/\s/.test(ch) || ch === '<' || ch === '>' || ch === '{' || ch === '}') {
+        flushToken()
+        continue
+      }
+    }
+    current += ch
+  }
+
+  flushSegment()
+  return segments
+}
+
+function isExplicitPathCandidate(token: string, platform: NodeJS.Platform): boolean {
+  if (!token) return false
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(token) || /^git@/i.test(token)) return false
+  if (VIRTUAL_DEVICE_PATHS.has(token)) return false
+
+  if (token === '~' || token.startsWith('~/') || token.startsWith('~\\')) return true
+  if (token === '..' || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(token)) return true
+  if (/^[a-zA-Z]:[\\/]/.test(token) || /^\\\\[^\\]+\\/.test(token)) return true
+
+  if (token.startsWith('/')) {
+    return platform === 'win32' ? token.indexOf('/', 1) !== -1 : true
+  }
+
+  return false
+}
+
+function extractSegmentPathCandidates(tokens: readonly string[], platform: NodeJS.Platform): string[] {
+  if (tokens.length === 0) return []
+  const cmdName = basename(stripMatchingOuterQuotes(tokens[0]).replace(/\\/g, '/'))
+    .replace(/\.exe$/i, '')
+    .toLowerCase()
+
+  if (cmdName === 'tr') return []
+
+  const isSearchCmd = SEARCH_PATTERN_COMMANDS.has(cmdName)
+  const isSedCmd = cmdName === 'sed'
+  const isAwkCmd = cmdName === 'awk' || cmdName === 'gawk' || cmdName === 'mawk' || cmdName === 'nawk'
+  const usesDelimiterFlag = DELIMITER_FLAG_COMMANDS.has(cmdName)
+
+  const hasExplicitScriptOrPattern =
+    (isSearchCmd &&
+      tokens.slice(1).some(t => {
+        const s = stripMatchingOuterQuotes(t)
+        return (
+          /^(?:-e|--regexp|-pattern)(?:=|$)/i.test(s) ||
+          (cmdName !== 'select-string' && /^-[a-zA-Z]*e$/.test(s)) ||
+          /^(?:-f|--file)(?:=|$)/i.test(s)
+        )
+      })) ||
+    (isSedCmd &&
+      tokens.slice(1).some(t => {
+        const s = stripMatchingOuterQuotes(t)
+        return /^(?:-e|--expression|-f|--file)(?:=|$)/.test(s) || /^-e.+/.test(s)
+      })) ||
+    (isAwkCmd && tokens.slice(1).some(t => /^(?:-f|--file)(?:=|$)/.test(stripMatchingOuterQuotes(t))))
+
+  let consumedPositionalScriptOrPattern = false
+  let nextIsExplicitPath = false
+  const candidates: string[] = []
+
+  for (let i = 1; i < tokens.length; i++) {
+    const rawTok = tokens[i]
+    const tok = stripMatchingOuterQuotes(rawTok)
+    if (!tok) continue
+
+    if (isSearchCmd && !nextIsExplicitPath) {
+      if (/^(?:-e|--regexp|-pattern)$/i.test(tok) || (cmdName !== 'select-string' && /^-[a-zA-Z]*e$/.test(tok))) {
+        i++
+        continue
+      }
+      if (/^(?:-e|--regexp|-pattern)=/i.test(tok)) {
+        continue
+      }
+      if (/^(?:-f|--file|-path|-literalpath)$/i.test(tok)) {
+        nextIsExplicitPath = true
+        continue
+      }
+      if (/^(?:-f|--file|-path|-literalpath)=/i.test(tok)) {
+        // Path value on `=`, handled below.
+      } else if (SEARCH_VALUE_FLAGS.has(tok)) {
+        i++
+        continue
+      }
+    } else if (isSedCmd && !nextIsExplicitPath) {
+      if (tok === '-e' || tok === '--expression') {
+        i++
+        continue
+      }
+      if (/^(?:-e|--expression)=/.test(tok) || /^-e.+/.test(tok)) {
+        continue
+      }
+      if (tok === '-f' || tok === '--file') {
+        nextIsExplicitPath = true
+        continue
+      }
+    } else if (isAwkCmd && !nextIsExplicitPath) {
+      if (tok === '-F' || tok === '--field-separator' || tok === '-v' || tok === '--assign') {
+        i++
+        continue
+      }
+      if (tok === '-f' || tok === '--file') {
+        nextIsExplicitPath = true
+        continue
+      }
+    } else if (usesDelimiterFlag && !nextIsExplicitPath && DELIMITER_VALUE_FLAGS.has(tok)) {
+      i++
+      continue
+    }
+
+    if (tok.startsWith('-')) {
+      nextIsExplicitPath = false
+      const eqIdx = tok.indexOf('=')
+      if (eqIdx > 0) {
+        const value = stripMatchingOuterQuotes(tok.slice(eqIdx + 1))
+        const pathArg = value.startsWith('@') ? value.slice(1) : value
+        if (isExplicitPathCandidate(pathArg, platform)) {
+          candidates.push(pathArg)
+        }
+      }
+      continue
+    }
+
+    if (
+      !nextIsExplicitPath &&
+      (isSearchCmd || isSedCmd || isAwkCmd) &&
+      !hasExplicitScriptOrPattern &&
+      !consumedPositionalScriptOrPattern
+    ) {
+      consumedPositionalScriptOrPattern = true
+      continue
+    }
+
+    nextIsExplicitPath = false
+    const pathArg = tok.startsWith('@') ? tok.slice(1) : tok
+    if (isExplicitPathCandidate(pathArg, platform)) {
+      candidates.push(pathArg)
+    }
+  }
+
+  return candidates
+}
+
+export function findExternalPathInShellCommand(
+  command: string,
+  opts: WorkspaceAccessOptions
+): WorkspacePathCheckResult | null {
+  if (!command.trim()) return null
+  const platform = opts.platform ?? process.platform
+
+  for (const backslashEscapes of [true, false]) {
+    const segments = splitShellSegmentsTokens(command, backslashEscapes)
+    for (const tokens of segments) {
+      for (const candidate of extractSegmentPathCandidates(tokens, platform)) {
+        const check = checkWorkspacePathAccess(candidate, opts)
+        if (!check.allowed) {
+          return check
+        }
+      }
+    }
+  }
+
+  return null
 }
 
 export function buildPlanModeReminder(opts: { planFilePath: string; planExists: boolean; sparse?: boolean }): string {
